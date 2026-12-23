@@ -1,0 +1,86 @@
+use anyhow::Result;
+use clap::Parser;
+
+use husk::cli::{AuthCommand, Cli, Command};
+use husk::config::store::{AppPaths, list_projects, prune_missing_projects};
+use husk::inspect::binary::inspect_binary;
+use husk::sbx::client::SbxClient;
+use husk::sbx::runner::{init_or_edit_config, remove_current_sandbox, run_sandbox, show_status};
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let paths = AppPaths::discover()?;
+
+    match cli.command {
+        None => run_sandbox(&paths, &cli.run_args, false),
+        Some(Command::Run(args)) => run_sandbox(&paths, &args, false),
+        Some(Command::Recreate(args)) => run_sandbox(&paths, &args, true),
+        Some(Command::Init(scope)) | Some(Command::Edit(scope)) => {
+            init_or_edit_config(&paths, scope.global, None)
+        }
+        Some(Command::Status) => show_status(&paths, None),
+        Some(Command::Rm { config }) => remove_current_sandbox(&paths, None, config),
+        Some(Command::Ls) => {
+            let projects = list_projects(&paths)?;
+            if projects.is_empty() {
+                println!(
+                    "No per-directory configurations saved under {}.",
+                    paths.projects_dir().display()
+                );
+            } else {
+                for (_, proj) in projects {
+                    let exists_tag = if proj.path.exists() { "ok" } else { "missing" };
+                    let agent = proj
+                        .agent
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "inherit".to_string());
+                    println!("[{exists_tag}] {} (agent: {agent})", proj.path.display());
+                }
+            }
+            Ok(())
+        }
+        Some(Command::Prune { dry_run }) => {
+            let pruned = prune_missing_projects(&paths, dry_run)?;
+            if pruned.is_empty() {
+                println!("No stale project configurations found.");
+            } else {
+                for p in pruned {
+                    if dry_run {
+                        println!("Would remove config for missing directory: {}", p.display());
+                    } else {
+                        println!("Removed config for missing directory: {}", p.display());
+                    }
+                }
+            }
+            Ok(())
+        }
+        Some(Command::InspectBin { binaries }) => {
+            for bin in binaries {
+                match inspect_binary(&bin) {
+                    Ok(info) => {
+                        println!(
+                            "{} -> {} ({} bytes) {}",
+                            info.command_name,
+                            info.resolved_path.display(),
+                            info.size_bytes,
+                            info.status_badge()
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("{bin} -> [ERROR {err}]");
+                    }
+                }
+            }
+            Ok(())
+        }
+        Some(Command::Auth { action }) => {
+            let client = SbxClient::new();
+            match action {
+                AuthCommand::Status => client.secret_ls(),
+                AuthCommand::Import { dry_run } => client.secret_import(dry_run),
+                AuthCommand::Set { service, oauth } => client.secret_set(service.as_deref(), oauth),
+            }
+        }
+    }
+}

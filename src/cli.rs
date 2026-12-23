@@ -1,0 +1,153 @@
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+
+use crate::config::schema::Agent;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "husk",
+    version,
+    about = "Interactive CLI wrapper for local Docker Sandboxes (sbx)",
+    long_about = "Manage global and per-directory Docker Sandbox (sbx) configurations with automatic host-binary kits, git identity, network policies, and Antigravity support."
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<Command>,
+
+    #[command(flatten)]
+    pub run_args: RunArgs,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Create or attach to the sandbox for the current directory (default action)
+    Run(RunArgs),
+
+    /// Interactively configure global defaults or per-directory overrides
+    Init(ScopeArgs),
+
+    /// Edit existing global or per-directory configuration interactively
+    Edit(ScopeArgs),
+
+    /// Show effective configuration, sandbox status, and config drift for the current directory
+    Status,
+
+    /// List all saved per-directory configurations
+    Ls,
+
+    /// Remove saved per-directory configurations whose directories no longer exist
+    Prune {
+        /// Preview which entries would be removed without deleting them
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Remove the sandbox associated with the current directory
+    Rm {
+        /// Also delete the saved per-directory configuration
+        #[arg(long)]
+        config: bool,
+    },
+
+    /// Remove and recreate the sandbox for the current directory from scratch
+    Recreate(RunArgs),
+
+    /// Inspect host binaries and check how they would be packaged into a kit
+    InspectBin {
+        /// Host command names or paths to inspect
+        #[arg(required = true)]
+        binaries: Vec<String>,
+    },
+
+    /// Manage host-side sbx credential proxy secrets (shared safely across sandboxes)
+    Auth {
+        #[command(subcommand)]
+        action: AuthCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuthCommand {
+    /// List secrets currently stored in the sbx host credential proxy
+    Status,
+
+    /// Import detected host environment API keys into the sbx credential proxy
+    Import {
+        /// Preview which environment variables would be imported without writing
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Store or update a service secret in the sbx credential proxy (e.g. anthropic, openai, github)
+    Set {
+        /// Service name (omit to select interactively)
+        service: Option<String>,
+
+        /// Start OAuth flow when supported by sbx (e.g. openai)
+        #[arg(long)]
+        oauth: bool,
+    },
+}
+
+#[derive(Debug, Args, Default, Clone)]
+pub struct ScopeArgs {
+    /// Target the global configuration (~/.config/husk/config.toml) instead of the current directory
+    #[arg(short, long)]
+    pub global: bool,
+}
+
+#[derive(Debug, Args, Default, Clone)]
+pub struct RunArgs {
+    /// Override the agent to run (e.g. antigravity, agy, claude, codex, opencode, shell)
+    #[arg(short, long)]
+    pub agent: Option<Agent>,
+
+    /// Host binary names or paths to include in the generated kit (repeatable)
+    #[arg(short = 'b', long = "bin")]
+    pub bins: Vec<String>,
+
+    /// Additional allowed network hosts or URLs (repeatable)
+    #[arg(long = "allow")]
+    pub allow: Vec<String>,
+
+    /// Additional denied network hosts or URLs (repeatable)
+    #[arg(long = "deny")]
+    pub deny: Vec<String>,
+
+    /// Force offline mode (deny all outbound network access)
+    #[arg(long, conflicts_with = "allow_all")]
+    pub offline: bool,
+
+    /// Allow all outbound network traffic (**)
+    #[arg(long, conflicts_with = "offline")]
+    pub allow_all: bool,
+
+    /// Use an in-container git clone instead of a writable bind mount
+    #[arg(long)]
+    pub clone: bool,
+
+    /// Remove the sandbox automatically after the agent exits
+    #[arg(long)]
+    pub rm: bool,
+
+    /// Override sandbox name
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// Print the generated kit and exact sbx commands without executing them
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Create the sandbox and apply policies without attaching interactively
+    #[arg(short, long)]
+    pub detach: bool,
+
+    /// Target workspace directory (defaults to current working directory)
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
+
+    /// Extra arguments forwarded to the agent after `--`
+    #[arg(last = true)]
+    pub agent_args: Vec<String>,
+}
