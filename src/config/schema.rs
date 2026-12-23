@@ -800,12 +800,27 @@ impl EffectiveConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct NetworkRules {
+    #[serde(default)]
+    pub allow: BTreeSet<String>,
+    #[serde(default)]
+    pub deny: BTreeSet<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxState {
     pub sandbox_name: String,
     pub project_path: PathBuf,
     pub structural_hash: String,
+    /// Empty while network rules are not known to be fully applied.
     pub network_hash: String,
+    /// Rules husk applied through `sbx policy` (`None` for states written by older versions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_rules: Option<NetworkRules>,
+    /// Hosts allowed by the generated kit, which `sbx policy rm` cannot revoke.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub kit_allow: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kit_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

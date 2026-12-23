@@ -2,14 +2,14 @@ use std::collections::BTreeSet;
 use std::io::IsTerminal;
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use inquire::Select;
 
 use crate::cli::{BashArgs, RunArgs};
-use crate::config::network::resolve_network;
+use crate::config::network::{ResolvedNetwork, deny_affects, resolve_network};
 use crate::config::schema::{
     Agent, BUILTIN_AGENTS, EffectiveConfig, GlobalConfig, ManagedMcpRecord, ManagedMcpRegistry,
-    ProjectConfig, SandboxState, derive_custom_sandbox_name, derive_sandbox_name,
+    NetworkRules, ProjectConfig, SandboxState, derive_custom_sandbox_name, derive_sandbox_name,
     effective_project_agents, match_derived_project_sandbox,
 };
 use crate::config::store::{
@@ -26,7 +26,7 @@ use crate::inspect::host_sync::{
 use crate::kit::builder::{build_kit, stage_antigravity_binary, stage_host_skills};
 use crate::sbx::client::{
     SbxClient, SbxCommand, build_attach_command, build_bash_command, build_create_command,
-    build_mcp_add_command, build_network_policy_commands,
+    build_mcp_add_command, build_network_policy_commands, plan_policy_changes,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,7 +278,6 @@ pub fn run_sandbox(paths: &AppPaths, args: &RunArgs, force_recreate: bool) -> Re
         staged_skills.as_ref(),
         Some(&synced_mcp_names),
     );
-    let policy_cmds = build_network_policy_commands(&effective.sandbox_name, &resolved_network);
     let attach_cmd = build_attach_command(
         &effective,
         &git_identity,
@@ -302,6 +301,7 @@ pub fn run_sandbox(paths: &AppPaths, args: &RunArgs, force_recreate: bool) -> Re
 
     let mut need_create = !exists;
     let mut need_policy = !exists;
+    let mut existing_state = None;
 
     if exists && force_recreate {
         println!("Removing existing sandbox '{}'...", effective.sandbox_name);
@@ -319,12 +319,20 @@ pub fn run_sandbox(paths: &AppPaths, args: &RunArgs, force_recreate: bool) -> Re
             current_kit_dir,
             &synced_mcp_names,
         );
+        // An empty hash means an earlier run failed before enforcing the rules.
+        let policy_pending = saved_state
+            .as_ref()
+            .is_some_and(|s| s.network_hash.is_empty());
+        let network_changed = saved_state
+            .as_ref()
+            .is_none_or(|s| s.network_hash != network_hash);
+        existing_state = saved_state;
         match drift {
             DriftStatus::InSync => {
                 println!("Reattaching to sandbox '{}'...", effective.sandbox_name);
             }
             DriftStatus::NetworkOnly => {
-                if std::io::stdin().is_terminal() {
+                if std::io::stdin().is_terminal() && !policy_pending {
                     let choice = Select::new(
                         &format!(
                             "Network settings changed for sandbox '{}'. What would you like to do?",
@@ -352,6 +360,7 @@ pub fn run_sandbox(paths: &AppPaths, args: &RunArgs, force_recreate: bool) -> Re
                 }
             }
             DriftStatus::Structural | DriftStatus::UnknownState => {
+                need_policy = network_changed;
                 if std::io::stdin().is_terminal() {
                     let choice = Select::new(
                         &format!(
@@ -359,7 +368,7 @@ pub fn run_sandbox(paths: &AppPaths, args: &RunArgs, force_recreate: bool) -> Re
                             effective.sandbox_name
                         ),
                         vec![
-                            "Attach to existing sandbox as-is",
+                            "Attach to existing sandbox (only network rules are updated)",
                             "Recreate sandbox with updated configuration",
                         ],
                     )
@@ -386,24 +395,32 @@ pub fn run_sandbox(paths: &AppPaths, args: &RunArgs, force_recreate: bool) -> Re
     }
 
     if need_policy {
-        for cmd in &policy_cmds {
-            if let Err(err) = client.run_capture(cmd) {
-                eprintln!("Warning: policy rule skipped or rejected: {err}");
-            }
-        }
-    }
-
-    if need_create || need_policy {
-        save_sandbox_state(
-            paths,
-            &SandboxState {
+        // Without a recreate, structural fields must keep describing the existing sandbox.
+        let state = if need_create {
+            Some(SandboxState {
                 sandbox_name: effective.sandbox_name.clone(),
                 project_path: effective.project_path.clone(),
                 structural_hash,
-                network_hash,
+                network_hash: String::new(),
+                network_rules: Some(NetworkRules::default()),
+                kit_allow: if built_kit.is_some() {
+                    resolved_network.allow_hosts.iter().cloned().collect()
+                } else {
+                    BTreeSet::new()
+                },
                 kit_dir: built_kit.as_ref().map(|k| k.dir.clone()),
                 mcp_servers: synced_mcp_names,
-            },
+            })
+        } else {
+            existing_state
+        };
+        apply_network_policy(
+            paths,
+            &client,
+            &effective.sandbox_name,
+            &resolved_network,
+            &network_hash,
+            state,
         )?;
     }
 
@@ -430,6 +447,119 @@ pub fn run_sandbox(paths: &AppPaths, args: &RunArgs, force_recreate: bool) -> Re
     }
 
     attach_res
+}
+
+/// Brings the sandbox's network rules in line with `network`, failing if sbx rejects any of them.
+/// Progress is saved after every accepted change so an interrupted update can be resumed.
+fn apply_network_policy(
+    paths: &AppPaths,
+    client: &SbxClient,
+    sandbox_name: &str,
+    network: &ResolvedNetwork,
+    network_hash: &str,
+    mut state: Option<SandboxState>,
+) -> Result<()> {
+    let mut desired = network.policy_rules();
+    let kit_leftovers = match &state {
+        Some(state) if !network.offline && !network.allow_all => {
+            revoke_kit_hosts(client, sandbox_name, &state.kit_allow, &mut desired)
+        }
+        _ => KitLeftovers::default(),
+    };
+    let known_rules = state.as_ref().and_then(|s| s.network_rules.clone());
+    let rules_known = known_rules.is_some();
+    if !rules_known {
+        eprintln!(
+            "Warning: the network rules already set on sandbox '{sandbox_name}' are unknown, so outdated ones cannot be revoked. Run `husk recreate` to start clean."
+        );
+    }
+    let mut applied = known_rules.unwrap_or_default();
+
+    if let Some(state) = &mut state {
+        state.network_hash.clear();
+        save_sandbox_state(paths, state)?;
+    }
+
+    for change in plan_policy_changes(&applied, &desired) {
+        client
+            .apply_policy_change(sandbox_name, &change)
+            .with_context(|| {
+                format!(
+                    "could not enforce the network rules of sandbox '{sandbox_name}', so the agent was not started (run `husk` to retry or `husk recreate` to start clean)"
+                )
+            })?;
+        change.record(&mut applied);
+        if rules_known && let Some(state) = &mut state {
+            state.network_rules = Some(applied.clone());
+            save_sandbox_state(paths, state)?;
+        }
+    }
+
+    if rules_known && let Some(state) = &mut state {
+        state.network_hash = network_hash.to_string();
+        save_sandbox_state(paths, state)?;
+    }
+    if !kit_leftovers.blocked.is_empty() {
+        eprintln!(
+            "Note: hosts still allowed by the kit of sandbox '{sandbox_name}' are now blocked by a deny rule: {}",
+            kit_leftovers.blocked.join(", ")
+        );
+    }
+    if !kit_leftovers.reachable.is_empty() {
+        eprintln!(
+            "Warning: hosts no longer in the allowlist may stay reachable through the kit of sandbox '{sandbox_name}' until `husk recreate`, because blocking them could affect hosts that are still needed: {}",
+            kit_leftovers.reachable.join(", ")
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct KitLeftovers {
+    blocked: Vec<String>,
+    reachable: Vec<String>,
+}
+
+/// Kit rules last as long as the sandbox, so hosts that left the allowlist need a deny rule.
+/// Hosts whose denial could affect the allowlist or the agent's own kit are only reported.
+fn revoke_kit_hosts(
+    client: &SbxClient,
+    sandbox_name: &str,
+    kit_allow: &BTreeSet<String>,
+    desired: &mut NetworkRules,
+) -> KitLeftovers {
+    let mut leftovers = KitLeftovers::default();
+    let stale: Vec<&String> = kit_allow
+        .iter()
+        .filter(|host| !desired.allow.contains(*host) && !desired.deny.contains(*host))
+        .collect();
+    if stale.is_empty() {
+        return leftovers;
+    }
+
+    let agent_hosts: Option<Vec<String>> = match client.kit_allowed_hosts(sandbox_name) {
+        Ok(hosts) => Some(hosts.difference(kit_allow).cloned().collect()),
+        Err(err) => {
+            eprintln!("Warning: could not read the kit rules of sandbox '{sandbox_name}': {err:#}");
+            None
+        }
+    };
+    for host in stale {
+        let blockable = agent_hosts.as_ref().is_some_and(|agent_hosts| {
+            !desired
+                .allow
+                .iter()
+                .chain(agent_hosts)
+                .any(|needed| deny_affects(host, needed))
+        });
+        if blockable {
+            leftovers.blocked.push(host.clone());
+        } else {
+            leftovers.reachable.push(host.clone());
+        }
+    }
+    desired.deny.extend(leftovers.blocked.iter().cloned());
+    leftovers
 }
 
 pub fn persist_last_used_agent(

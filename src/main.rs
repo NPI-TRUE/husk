@@ -1,15 +1,29 @@
+use std::process::ExitCode;
+
 use anyhow::Result;
 use clap::Parser;
 
 use husk::cli::{AuthCommand, Cli, Command};
 use husk::config::store::{AppPaths, list_projects, prune_missing_projects};
 use husk::inspect::binary::inspect_binary;
-use husk::sbx::client::SbxClient;
+use husk::sbx::client::{CommandExit, SbxClient};
 use husk::sbx::runner::{
     init_or_edit_config, open_project_bash, remove_current_sandbox, run_sandbox, show_status,
 };
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Error: {err:?}");
+            err.downcast_ref::<CommandExit>()
+                .and_then(|exit| u8::try_from(exit.code).ok())
+                .map_or(ExitCode::FAILURE, ExitCode::from)
+        }
+    }
+}
+
+fn run() -> Result<()> {
     let cli = Cli::parse();
     let paths = AppPaths::discover()?;
 

@@ -8,7 +8,7 @@ use tempfile::TempDir;
 
 use clap::{CommandFactory, Parser};
 use husk::cli::{BashArgs, Cli, Command, RunArgs};
-use husk::config::network::{normalize_host_pattern, resolve_network};
+use husk::config::network::{deny_affects, normalize_host_pattern, resolve_network};
 use husk::config::schema::{
     Agent, AntigravityConfig, EffectiveConfig, GitConfig, GitMode, GlobalConfig, ManagedMcpRecord,
     ManagedMcpRegistry, NetworkMode, ProjectConfig, SandboxState, derive_custom_sandbox_name,
@@ -54,6 +54,14 @@ fn normalizes_urls_wildcards_and_cidrs() -> Result<()> {
     assert_eq!(
         normalize_host_pattern("2001:db8::1/128")?,
         "2001:db8::1/128"
+    );
+    assert_eq!(
+        normalize_host_pattern("https://registry.npmjs.org/@types/node")?,
+        "registry.npmjs.org"
+    );
+    assert_eq!(
+        normalize_host_pattern("https://user@example.com/a@b?c=d@e")?,
+        "example.com"
     );
     assert!(normalize_host_pattern("   ").is_err());
     assert!(normalize_host_pattern("foo bar.com").is_err());
@@ -452,6 +460,8 @@ fn detects_structural_and_network_drift() {
         project_path: PathBuf::from("/tmp/demo"),
         structural_hash: "aaa".to_string(),
         network_hash: "bbb".to_string(),
+        network_rules: None,
+        kit_allow: BTreeSet::new(),
         kit_dir: Some(kit_a.clone()),
         mcp_servers: vec!["pviz".to_string()],
     };
@@ -1200,6 +1210,8 @@ fn matches_and_discovers_all_project_sandboxes_across_agents_and_states() -> Res
             project_path: project_a.clone(),
             structural_hash: "s1".to_string(),
             network_hash: "n1".to_string(),
+            network_rules: None,
+            kit_allow: BTreeSet::new(),
             kit_dir: None,
             mcp_servers: Vec::new(),
         },
@@ -1211,6 +1223,8 @@ fn matches_and_discovers_all_project_sandboxes_across_agents_and_states() -> Res
             project_path: project_b.clone(),
             structural_hash: "s2".to_string(),
             network_hash: "n2".to_string(),
+            network_rules: None,
+            kit_allow: BTreeSet::new(),
             kit_dir: None,
             mcp_servers: Vec::new(),
         },
@@ -1261,5 +1275,246 @@ fn matches_and_discovers_all_project_sandboxes_across_agents_and_states() -> Res
     assert!(!resolved_names.contains(&claude_b.as_str()));
     assert!(!resolved_names.contains(&"unrelated-sbx"));
     assert_eq!(resolved_names.len(), 7);
+    Ok(())
+}
+
+/// Stand-in for `sbx` that keeps sandboxes and per-sandbox rules on disk and, like the real CLI,
+/// refuses a rule while the opposite decision exists for the same resource.
+const FAKE_SBX: &str = r#"#!/bin/bash
+echo "$*" >>"$FAKE_SBX/log"
+case "$1" in
+  inspect) [ -e "$FAKE_SBX/sandboxes/$2" ] ;;
+  create) mkdir -p "$FAKE_SBX/sandboxes/$3"/{allow,deny} ;;
+  rm) rm -r "$FAKE_SBX/sandboxes/$3" ;;
+  run) exit "${FAKE_RUN_EXIT:-0}" ;;
+  policy)
+    if [ "$2" = ls ]; then
+      [ -z "$FAKE_KIT_HOSTS" ] || kit="\"${FAKE_KIT_HOSTS//,/\",\"}\""
+      echo "{\"rules\":[{\"decision\":\"allow\",\"resources\":[$kit]}]}"
+      exit 0
+    fi
+    [ -z "$FAKE_POLICY_FAIL" ] || { echo "policy rejected" >&2; exit 1; }
+    verb="$2"
+    while [ $# -gt 1 ]; do [ "$1" = --sandbox ] && box="$FAKE_SBX/sandboxes/$2"; shift; done
+    IFS=, read -ra hosts <<<"$1"
+    for host in "${hosts[@]}"; do
+      case "$verb" in
+        rm) rm "$box"/*/"$host" 2>/dev/null || {
+          case ",$FAKE_KIT_HOSTS," in
+            *",$host,"*) echo "error: \"$host\" is covered by rule 1, which is managed by a kit" >&2 ;;
+            *) echo "error: remove network rule: remove-resource: not found" >&2 ;;
+          esac
+          exit 1
+        } ;;
+        allow) [ ! -e "$box/deny/$host" ] && touch "$box/allow/$host" || exit 1 ;;
+        deny) [ ! -e "$box/allow/$host" ] && touch "$box/deny/$host" || exit 1 ;;
+      esac
+    done ;;
+esac
+"#;
+
+struct FakeHost {
+    root: TempDir,
+}
+
+impl FakeHost {
+    fn new() -> Result<Self> {
+        let root = TempDir::new()?;
+        for dir in ["bin", "home", "project", "config", "sandboxes"] {
+            fs::create_dir(root.path().join(dir))?;
+        }
+        let sbx = root.path().join("bin/sbx");
+        fs::write(&sbx, FAKE_SBX)?;
+        fs::set_permissions(&sbx, fs::Permissions::from_mode(0o755))?;
+        Ok(Self { root })
+    }
+
+    fn husk(&self, args: &[&str], envs: &[(&str, &str)]) -> Result<std::process::Output> {
+        let root = self.root.path();
+        let path = std::env::var("PATH").unwrap_or_default();
+        Ok(std::process::Command::new(env!("CARGO_BIN_EXE_husk"))
+            .args(args)
+            .current_dir(root.join("project"))
+            .stdin(std::process::Stdio::null())
+            .env("PATH", format!("{}:{path}", root.join("bin").display()))
+            .env("HOME", root.join("home"))
+            .env("HUSK_CONFIG_DIR", root.join("config"))
+            .env("HUSK_CACHE_DIR", root.join("cache"))
+            .env("FAKE_SBX", root)
+            .envs(envs.iter().copied())
+            .output()?)
+    }
+
+    fn husk_ok(&self, args: &[&str]) -> Result<String> {
+        let output = self.husk(args, &[])?;
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        assert!(output.status.success(), "husk {args:?} failed: {stderr}");
+        Ok(stderr)
+    }
+
+    fn rules(&self, decision: &str) -> Result<BTreeSet<String>> {
+        let mut rules = BTreeSet::new();
+        for sandbox in fs::read_dir(self.root.path().join("sandboxes"))? {
+            for rule in fs::read_dir(sandbox?.path().join(decision))? {
+                rules.insert(rule?.file_name().to_string_lossy().to_string());
+            }
+        }
+        Ok(rules)
+    }
+
+    fn agent_starts(&self) -> Result<usize> {
+        let log = fs::read_to_string(self.root.path().join("log"))?;
+        Ok(log.lines().filter(|l| l.starts_with("run ")).count())
+    }
+}
+
+#[test]
+fn does_not_start_agent_when_network_policy_is_rejected() -> Result<()> {
+    let host = FakeHost::new()?;
+    for _ in 0..2 {
+        let failed = host.husk(&["--offline"], &[("FAKE_POLICY_FAIL", "1")])?;
+        assert!(!failed.status.success());
+        assert_eq!(host.agent_starts()?, 0);
+    }
+
+    host.husk_ok(&["--offline"])?;
+    assert_eq!(host.rules("deny")?, BTreeSet::from(["**".to_string()]));
+    assert_eq!(host.agent_starts()?, 1);
+    Ok(())
+}
+
+#[test]
+fn network_changes_revoke_outdated_rules_on_existing_sandbox() -> Result<()> {
+    let host = FakeHost::new()?;
+    let everything = BTreeSet::from(["**".to_string()]);
+
+    host.husk_ok(&["--allow", "old.example.com", "--deny", "evil.example.com"])?;
+    assert!(host.rules("allow")?.contains("old.example.com"));
+    assert!(host.rules("deny")?.contains("evil.example.com"));
+
+    let stderr = host.husk_ok(&["--allow", "new.example.com"])?;
+    assert!(host.rules("allow")?.contains("new.example.com"));
+    assert!(!host.rules("allow")?.contains("old.example.com"));
+    // The kit still allows it, so revoking the policy rule alone would not be enough.
+    let blocked = BTreeSet::from(["old.example.com".to_string()]);
+    assert_eq!(host.rules("deny")?, blocked);
+    assert!(stderr.contains("blocked by a deny rule: old.example.com"));
+
+    host.husk_ok(&["--offline"])?;
+    assert!(host.rules("allow")?.is_empty());
+    assert_eq!(host.rules("deny")?, everything);
+
+    // Going through offline must not make husk forget what the kit allows.
+    host.husk_ok(&["--allow", "new.example.com"])?;
+    assert_eq!(host.rules("deny")?, blocked);
+
+    host.husk_ok(&["--allow", "old.example.com"])?;
+    assert!(host.rules("allow")?.contains("old.example.com"));
+    assert!(host.rules("deny")?.is_empty());
+
+    host.husk_ok(&["--allow-all"])?;
+    assert_eq!(host.rules("allow")?, everything);
+    assert!(host.rules("deny")?.is_empty());
+
+    host.husk_ok(&["--offline"])?;
+    assert!(host.rules("allow")?.is_empty());
+    assert_eq!(host.rules("deny")?, everything);
+    Ok(())
+}
+
+#[test]
+fn denying_a_preset_host_overrides_the_preset() -> Result<()> {
+    let host = FakeHost::new()?;
+    host.husk_ok(&["--deny", "api.github.com"])?;
+    assert!(!host.rules("allow")?.contains("api.github.com"));
+    assert!(host.rules("allow")?.contains("github.com"));
+    assert!(host.rules("deny")?.contains("api.github.com"));
+    Ok(())
+}
+
+#[test]
+fn enforces_offline_on_sandbox_with_state_from_older_version() -> Result<()> {
+    let host = FakeHost::new()?;
+    host.husk_ok(&[])?;
+    let state_dir = host.root.path().join("cache/state");
+    for entry in fs::read_dir(&state_dir)? {
+        let path = entry?.path();
+        let mut state: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
+        if let Some(map) = state.as_object_mut() {
+            assert!(map.remove("network_rules").is_some());
+        }
+        fs::write(&path, state.to_string())?;
+    }
+
+    let stderr = host.husk_ok(&["--offline"])?;
+    assert!(stderr.contains("cannot be revoked"));
+    assert!(host.rules("deny")?.contains("**"));
+    Ok(())
+}
+
+#[test]
+fn agent_failure_keeps_exit_code_and_hides_secrets() -> Result<()> {
+    let host = FakeHost::new()?;
+    fs::write(
+        host.root.path().join("config/config.toml"),
+        "[sandbox.env]\nMY_TOKEN = \"s3cr3t\"\n",
+    )?;
+    let output = host.husk(&[], &[("FAKE_RUN_EXIT", "42")])?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(42));
+    assert!(stderr.contains("MY_TOKEN="));
+    assert!(!stderr.contains("s3cr3t"));
+
+    let server = HostMcpServer {
+        name: "remote".to_string(),
+        transport: HostMcpTransport::Http {
+            url: "https://mcp.example.com".to_string(),
+            headers: BTreeMap::from([("Authorization".to_string(), "Bearer s3cr3t".to_string())]),
+        },
+        source: PathBuf::from("/tmp/mcp.json"),
+    };
+    let redacted = build_mcp_add_command("remote", &server, true).format_redacted();
+    assert!(redacted.contains("Authorization:"));
+    assert!(!redacted.contains("s3cr3t"));
+    Ok(())
+}
+
+#[test]
+fn revoking_kit_hosts_never_blocks_hosts_still_needed() -> Result<()> {
+    let host = FakeHost::new()?;
+    host.husk_ok(&["--allow", "api.agent.com", "--allow", "*.example.com"])?;
+
+    let output = host.husk(
+        &["--allow", "api.example.com"],
+        &[("FAKE_KIT_HOSTS", "api.agent.com,api.agent.com:443")],
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(host.rules("deny")?.is_empty());
+    assert!(stderr.contains("still needed: *.example.com, api.agent.com"));
+
+    assert!(deny_affects("api.example.com", "api.example.com:443"));
+    assert!(deny_affects("api.example.com", "*.example.com"));
+    assert!(deny_affects("10.0.0.0/8", "example.com"));
+    assert!(!deny_affects("*.example.com", "example.com"));
+    assert!(!deny_affects("example.com", "notexample.com"));
+    Ok(())
+}
+
+#[test]
+fn tolerates_rules_already_removed_outside_husk() -> Result<()> {
+    for kit_hosts in ["", "old.example.com"] {
+        let host = FakeHost::new()?;
+        host.husk_ok(&["--allow", "old.example.com"])?;
+        for sandbox in fs::read_dir(host.root.path().join("sandboxes"))? {
+            fs::remove_file(sandbox?.path().join("allow/old.example.com"))?;
+        }
+
+        let output = host.husk(&["--offline"], &[("FAKE_KIT_HOSTS", kit_hosts)])?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(host.rules("allow")?.is_empty());
+        assert_eq!(host.rules("deny")?, BTreeSet::from(["**".to_string()]));
+    }
     Ok(())
 }

@@ -1,11 +1,13 @@
 use std::collections::BTreeSet;
+use std::fmt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
 use crate::config::network::ResolvedNetwork;
-use crate::config::schema::EffectiveConfig;
+use crate::config::schema::{EffectiveConfig, NetworkRules};
 use crate::inspect::git::GitIdentity;
 use crate::inspect::host_sync::{HostMcpServer, HostMcpTransport};
 use crate::kit::builder::{
@@ -36,7 +38,59 @@ impl SbxCommand {
         }
         parts.join(" ")
     }
+
+    /// Like `format_shell`, but hides env values, headers and MCP arguments, which may hold
+    /// secrets. Use it for anything printed outside an explicit dry-run.
+    pub fn format_redacted(&self) -> String {
+        let mut args = Vec::with_capacity(self.args.len());
+        let mut previous = "";
+        for arg in &self.args {
+            let redacted = match previous {
+                "-e" => redact_after(arg, '='),
+                "--header" => redact_after(arg, ':'),
+                _ if arg.starts_with("--args=") => redact_after(arg, '='),
+                _ => arg.clone(),
+            };
+            args.push(redacted);
+            previous = arg;
+        }
+        Self { args }.format_shell()
+    }
 }
+
+fn redact_after(arg: &str, separator: char) -> String {
+    match arg.split_once(separator) {
+        Some((key, _)) => format!("{key}{separator}<redacted>"),
+        None => "<redacted>".to_string(),
+    }
+}
+
+fn is_missing_rule(err: &anyhow::Error) -> bool {
+    let message = err.to_string();
+    [
+        "remove-resource: not found",
+        "no scoped policy found",
+        // Only the kit's own rule is left for this resource.
+        "which is managed by a kit",
+    ]
+    .iter()
+    .any(|reason| message.contains(reason))
+}
+
+/// A child `sbx` command that ran and exited unsuccessfully.
+#[derive(Debug)]
+pub struct CommandExit {
+    pub command: String,
+    pub code: i32,
+}
+
+impl fmt::Display for CommandExit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "`{}` exited with status {}", self.command, self.code)
+    }
+}
+
+impl std::error::Error for CommandExit {}
 
 pub struct SbxClient {
     binary: String,
@@ -90,18 +144,61 @@ impl SbxClient {
         Ok(())
     }
 
+    /// Hosts allowed by the kits of a sandbox: the agent's own kit and the one built by husk.
+    pub fn kit_allowed_hosts(&self, sandbox_name: &str) -> Result<BTreeSet<String>> {
+        #[derive(serde::Deserialize)]
+        struct Listing {
+            rules: Vec<Rule>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Rule {
+            decision: String,
+            #[serde(default)]
+            resources: Vec<String>,
+        }
+        let output = self.run_capture(&SbxCommand::new([
+            "policy",
+            "ls",
+            sandbox_name,
+            "--type",
+            "network",
+            "--source",
+            "kit",
+            "--json",
+        ]))?;
+        let listing: Listing =
+            serde_json::from_str(&output).context("unexpected output from `sbx policy ls`")?;
+        Ok(listing
+            .rules
+            .into_iter()
+            .filter(|rule| rule.decision == "allow")
+            .flat_map(|rule| rule.resources)
+            .collect())
+    }
+
+    /// Applies a policy change. Revoking a rule that no longer exists counts as success, since it
+    /// may have been removed directly with `sbx policy rm`.
+    pub fn apply_policy_change(&self, sandbox_name: &str, change: &PolicyChange) -> Result<()> {
+        match self.run_capture(&change.command(sandbox_name)) {
+            Err(err) if matches!(change, PolicyChange::Remove(_)) && is_missing_rule(&err) => {
+                Ok(())
+            }
+            result => result.map(|_| ()),
+        }
+    }
+
     pub fn run_capture(&self, cmd: &SbxCommand) -> Result<String> {
         let output = Command::new(&self.binary)
             .args(&cmd.args)
             .output()
-            .with_context(|| format!("failed to execute `{}`", cmd.format_shell()))?;
+            .with_context(|| format!("failed to execute `{}`", cmd.format_redacted()))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
             bail!(
                 "command failed: {}\n{}\n{}",
-                cmd.format_shell(),
+                cmd.format_redacted(),
                 stdout.trim(),
                 stderr.trim()
             );
@@ -116,11 +213,18 @@ impl SbxClient {
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .status()
-            .with_context(|| format!("failed to execute `{}`", cmd.format_shell()))?;
+            .with_context(|| format!("failed to execute `{}`", cmd.format_redacted()))?;
 
         if !status.success() {
-            let code = status.code().unwrap_or(1);
-            bail!("`{}` exited with status {code}", cmd.format_shell());
+            let code = status
+                .code()
+                .or_else(|| status.signal().map(|signal| 128 + signal))
+                .unwrap_or(1);
+            return Err(CommandExit {
+                command: cmd.format_redacted(),
+                code,
+            }
+            .into());
         }
         Ok(())
     }
@@ -374,60 +478,85 @@ pub fn build_create_command(
     SbxCommand { args }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyChange {
+    Remove(String),
+    Deny(BTreeSet<String>),
+    Allow(BTreeSet<String>),
+}
+
+impl PolicyChange {
+    pub fn command(&self, sandbox_name: &str) -> SbxCommand {
+        let (verb, hosts) = match self {
+            Self::Remove(host) => {
+                return SbxCommand::new([
+                    "policy",
+                    "rm",
+                    "network",
+                    "--force",
+                    "--sandbox",
+                    sandbox_name,
+                    "--resource",
+                    host,
+                ]);
+            }
+            Self::Deny(hosts) => ("deny", hosts),
+            Self::Allow(hosts) => ("allow", hosts),
+        };
+        let mut args = vec!["policy", verb, "network", "--sandbox", sandbox_name];
+        if hosts.contains("**") {
+            args.extend(["--protocol", "tcp,udp"]);
+        }
+        let joined = hosts.iter().cloned().collect::<Vec<_>>().join(",");
+        args.push(&joined);
+        SbxCommand::new(args)
+    }
+
+    /// Updates `rules` to reflect that this change was accepted by sbx.
+    pub fn record(&self, rules: &mut NetworkRules) {
+        match self {
+            Self::Remove(host) => {
+                rules.allow.remove(host);
+                rules.deny.remove(host);
+            }
+            Self::Deny(hosts) => rules.deny.extend(hosts.iter().cloned()),
+            Self::Allow(hosts) => rules.allow.extend(hosts.iter().cloned()),
+        }
+    }
+}
+
+/// Plans the changes from `applied` to `desired`. Stale rules go first because sbx refuses a
+/// rule while the opposite decision exists for the same resource.
+pub fn plan_policy_changes(applied: &NetworkRules, desired: &NetworkRules) -> Vec<PolicyChange> {
+    let stale: BTreeSet<&String> = applied
+        .allow
+        .difference(&desired.allow)
+        .chain(applied.deny.difference(&desired.deny))
+        .collect();
+    let mut changes: Vec<PolicyChange> = stale
+        .into_iter()
+        .map(|host| PolicyChange::Remove(host.clone()))
+        .collect();
+
+    let deny: BTreeSet<String> = desired.deny.difference(&applied.deny).cloned().collect();
+    if !deny.is_empty() {
+        changes.push(PolicyChange::Deny(deny));
+    }
+    let allow: BTreeSet<String> = desired.allow.difference(&applied.allow).cloned().collect();
+    if !allow.is_empty() {
+        changes.push(PolicyChange::Allow(allow));
+    }
+    changes
+}
+
 pub fn build_network_policy_commands(
     sandbox_name: &str,
     network: &ResolvedNetwork,
 ) -> Vec<SbxCommand> {
-    let mut cmds = Vec::new();
-
-    if network.offline {
-        cmds.push(SbxCommand::new([
-            "policy",
-            "deny",
-            "network",
-            "--sandbox",
-            sandbox_name,
-            "--protocol",
-            "tcp,udp",
-            "**",
-        ]));
-        return cmds;
-    }
-
-    if network.allow_all {
-        cmds.push(SbxCommand::new([
-            "policy",
-            "allow",
-            "network",
-            "--sandbox",
-            sandbox_name,
-            "--protocol",
-            "tcp,udp",
-            "**",
-        ]));
-    } else if !network.allow_hosts.is_empty() {
-        cmds.push(SbxCommand::new([
-            "policy",
-            "allow",
-            "network",
-            "--sandbox",
-            sandbox_name,
-            &network.allow_hosts.join(","),
-        ]));
-    }
-
-    if !network.deny_hosts.is_empty() {
-        cmds.push(SbxCommand::new([
-            "policy",
-            "deny",
-            "network",
-            "--sandbox",
-            sandbox_name,
-            &network.deny_hosts.join(","),
-        ]));
-    }
-
-    cmds
+    plan_policy_changes(&NetworkRules::default(), &network.policy_rules())
+        .iter()
+        .map(|change| change.command(sandbox_name))
+        .collect()
 }
 
 pub fn build_attach_command(

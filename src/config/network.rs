@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
 
-use crate::config::schema::{EffectiveConfig, NetworkMode};
+use crate::config::schema::{EffectiveConfig, NetworkMode, NetworkRules};
 
 pub const ANTIGRAVITY_PRESET_NAME: &str = "antigravity";
 
@@ -12,6 +12,27 @@ pub struct ResolvedNetwork {
     pub allow_all: bool,
     pub allow_hosts: Vec<String>,
     pub deny_hosts: Vec<String>,
+}
+
+impl ResolvedNetwork {
+    /// Sandbox-scoped rules that `sbx policy` must hold for this network configuration.
+    pub fn policy_rules(&self) -> NetworkRules {
+        let everything = || BTreeSet::from(["**".to_string()]);
+        if self.offline {
+            return NetworkRules {
+                allow: BTreeSet::new(),
+                deny: everything(),
+            };
+        }
+        NetworkRules {
+            allow: if self.allow_all {
+                everything()
+            } else {
+                self.allow_hosts.iter().cloned().collect()
+            },
+            deny: self.deny_hosts.iter().cloned().collect(),
+        }
+    }
 }
 
 pub fn default_presets() -> BTreeMap<String, Vec<String>> {
@@ -96,20 +117,17 @@ pub fn normalize_host_pattern(raw: &str) -> Result<String> {
         None => trimmed,
     };
 
-    let without_userinfo = match without_scheme.rfind('@') {
-        Some(idx) => &without_scheme[idx + 1..],
-        None => without_scheme,
-    };
-
     // Preserve CIDR notation such as `10.0.0.0/8` or `2001:db8::1/128`.
-    let host_part = if is_cidr_like(without_userinfo) {
-        without_userinfo
+    let host_part = if is_cidr_like(without_scheme) {
+        without_scheme
     } else {
-        without_userinfo
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or("")
-            .trim()
+        // Isolate the authority first: `@` is also valid in paths (e.g. npm scopes).
+        let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+        match authority.rfind('@') {
+            Some(idx) => &authority[idx + 1..],
+            None => authority,
+        }
+        .trim()
     };
 
     if host_part.is_empty() {
@@ -132,8 +150,59 @@ fn is_cidr_like(s: &str) -> bool {
     addr.parse::<std::net::IpAddr>().is_ok()
 }
 
+/// Whether denying `denied` could also block traffic that `allowed` permits. Deny rules win in
+/// sbx, so this errs towards `true` when the overlap cannot be ruled out.
+pub fn deny_affects(denied: &str, allowed: &str) -> bool {
+    let denied = strip_port(denied);
+    let allowed = strip_port(allowed);
+    // Allowed hostnames are also checked against address rules once resolved.
+    if is_address(denied) {
+        return true;
+    }
+    if is_address(allowed) {
+        return false;
+    }
+    let suffix = |pattern: &str| pattern.rsplit_once('*').map(|(_, tail)| tail.to_string());
+    match (suffix(denied), suffix(allowed)) {
+        (None, None) => denied == allowed,
+        (Some(tail), None) => allowed.ends_with(&tail),
+        (None, Some(tail)) => denied.ends_with(&tail),
+        (Some(a), Some(b)) => a.ends_with(&b) || b.ends_with(&a),
+    }
+}
+
+fn strip_port(pattern: &str) -> &str {
+    match pattern.rsplit_once(':') {
+        Some((host, port))
+            if !port.is_empty()
+                && port.chars().all(|c| c.is_ascii_digit())
+                && (!host.contains(':') || host.ends_with(']')) =>
+        {
+            host
+        }
+        _ => pattern,
+    }
+}
+
+fn is_address(pattern: &str) -> bool {
+    is_cidr_like(pattern)
+        || pattern
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok()
+}
+
 pub fn resolve_network(effective: &EffectiveConfig) -> Result<ResolvedNetwork> {
     let deny_hosts = effective.network.deny.clone();
+    if deny_hosts.iter().any(|h| h == "**") {
+        return Ok(ResolvedNetwork {
+            offline: true,
+            allow_all: false,
+            allow_hosts: Vec::new(),
+            deny_hosts,
+        });
+    }
 
     match effective.network.mode {
         NetworkMode::Offline => Ok(ResolvedNetwork {
@@ -180,6 +249,11 @@ pub fn resolve_network(effective: &EffectiveConfig) -> Result<ResolvedNetwork> {
                     });
                 }
                 allow_set.insert(normalized);
+            }
+
+            // sbx refuses opposite decisions for the same resource, and deny must win.
+            for host in &deny_hosts {
+                allow_set.remove(host);
             }
 
             let allow_hosts: Vec<String> = allow_set.into_iter().collect();
