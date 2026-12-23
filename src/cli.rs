@@ -8,8 +8,10 @@ use crate::config::schema::Agent;
 #[command(
     name = "husk",
     version,
+    subcommand_precedence_over_arg = true,
     about = "Interactive CLI wrapper for local Docker Sandboxes (sbx)",
-    long_about = "Manage global and per-directory Docker Sandbox (sbx) configurations with automatic host-binary kits, git identity, network policies, and Antigravity support."
+    long_about = "Manage global and per-directory Docker Sandbox (sbx) configurations with automatic host-binary kits, git identity, network policies, and Antigravity support.",
+    after_help = "Quick agent switch:\n  husk <agent>    Run a specific agent (e.g. `husk claude`, `husk agy`, `husk codex`) and remember it as the project default"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -31,7 +33,11 @@ pub enum Command {
     Edit(ScopeArgs),
 
     /// Show effective configuration, sandbox status, and config drift for the current directory
-    Status,
+    Status {
+        /// Inspect a specific agent instead of the default / last used one
+        #[arg(short, long)]
+        agent: Option<Agent>,
+    },
 
     /// List all saved per-directory configurations
     Ls,
@@ -45,6 +51,14 @@ pub enum Command {
 
     /// Remove the sandbox associated with the current directory
     Rm {
+        /// Agent sandbox to remove (defaults to the last used / active agent)
+        #[arg(short, long, conflicts_with = "all")]
+        agent: Option<Agent>,
+
+        /// Remove sandboxes for all agents configured in this project
+        #[arg(long)]
+        all: bool,
+
         /// Also delete the saved per-directory configuration
         #[arg(long)]
         config: bool,
@@ -99,6 +113,10 @@ pub struct ScopeArgs {
 
 #[derive(Debug, Args, Default, Clone)]
 pub struct RunArgs {
+    /// Agent shortcut to run (e.g. `husk claude`, `husk agy`, `husk codex`)
+    #[arg(value_name = "AGENT", conflicts_with = "agent")]
+    pub target_agent: Option<Agent>,
+
     /// Override the agent to run (e.g. antigravity, agy, claude, codex, opencode, shell)
     #[arg(short, long)]
     pub agent: Option<Agent>,
@@ -150,4 +168,10 @@ pub struct RunArgs {
     /// Extra arguments forwarded to the agent after `--`
     #[arg(last = true)]
     pub agent_args: Vec<String>,
+}
+
+impl RunArgs {
+    pub fn requested_agent(&self) -> Option<&Agent> {
+        self.agent.as_ref().or(self.target_agent.as_ref())
+    }
 }

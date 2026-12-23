@@ -6,7 +6,9 @@ use inquire::Select;
 
 use crate::cli::RunArgs;
 use crate::config::network::resolve_network;
-use crate::config::schema::{EffectiveConfig, SandboxState};
+use crate::config::schema::{
+    Agent, EffectiveConfig, ProjectConfig, SandboxState, effective_project_agents,
+};
 use crate::config::store::{
     AppPaths, canonicalize_project_dir, delete_project, delete_sandbox_state, global_exists,
     load_global, load_project, load_sandbox_state, save_global, save_project, save_sandbox_state,
@@ -228,6 +230,14 @@ pub fn run_sandbox(paths: &AppPaths, args: &RunArgs, force_recreate: bool) -> Re
         )?;
     }
 
+    persist_last_used_agent(
+        paths,
+        &project_dir,
+        project,
+        &effective.agent,
+        args.requested_agent().is_some(),
+    )?;
+
     if args.detach {
         println!("{}", effective.sandbox_name);
         return Ok(());
@@ -245,16 +255,48 @@ pub fn run_sandbox(paths: &AppPaths, args: &RunArgs, force_recreate: bool) -> Re
     attach_res
 }
 
-pub fn show_status(paths: &AppPaths, dir: Option<&Path>) -> Result<()> {
+pub fn persist_last_used_agent(
+    paths: &AppPaths,
+    project_dir: &Path,
+    existing_project: Option<ProjectConfig>,
+    used_agent: &Agent,
+    explicitly_requested: bool,
+) -> Result<()> {
+    match existing_project {
+        Some(mut proj) => {
+            if proj.agents.is_empty() && proj.agent.is_none() {
+                if proj.last_agent.as_ref() != Some(used_agent) {
+                    proj.last_agent = Some(used_agent.clone());
+                    save_project(paths, &proj)?;
+                }
+            } else if proj.record_used_agent(used_agent) {
+                save_project(paths, &proj)?;
+            }
+        }
+        None if explicitly_requested => {
+            let mut proj = ProjectConfig::new(project_dir.to_path_buf());
+            proj.last_agent = Some(used_agent.clone());
+            save_project(paths, &proj)?;
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+pub fn show_status(
+    paths: &AppPaths,
+    dir: Option<&Path>,
+    agent_override: Option<Agent>,
+) -> Result<()> {
     let project_dir = canonicalize_project_dir(dir)?;
     let global = load_global(paths)?;
     let project = load_project(paths, &project_dir)?;
-    let effective = EffectiveConfig::resolve(
-        project_dir.clone(),
-        &global,
-        project.as_ref(),
-        &RunArgs::default(),
-    )?;
+    let run_args = RunArgs {
+        agent: agent_override,
+        ..RunArgs::default()
+    };
+    let effective =
+        EffectiveConfig::resolve(project_dir.clone(), &global, project.as_ref(), &run_args)?;
     let git_identity = resolve_git_identity(&effective.git, &project_dir);
     let resolved_network = resolve_network(&effective)?;
 
@@ -308,6 +350,59 @@ pub fn show_status(paths: &AppPaths, dir: Option<&Path>) -> Result<()> {
             "none (inheriting global)".to_string()
         }
     );
+
+    let configured = effective_project_agents(&global, project.as_ref());
+    if configured.len() > 1 {
+        let default_agent = project
+            .as_ref()
+            .and_then(ProjectConfig::default_agent)
+            .unwrap_or_else(|| global.effective_default_agent());
+        let label = if project
+            .as_ref()
+            .is_some_and(|p| !p.configured_agents().is_empty())
+        {
+            "Project agents:"
+        } else {
+            "Agents (global):"
+        };
+        println!("{label}");
+        for agent in &configured {
+            let marker = if default_agent == *agent { "*" } else { " " };
+            let agent_eff = EffectiveConfig::resolve(
+                project_dir.clone(),
+                &global,
+                project.as_ref(),
+                &RunArgs {
+                    agent: Some(agent.clone()),
+                    ..RunArgs::default()
+                },
+            )?;
+            let agent_exists = client
+                .sandbox_exists(&agent_eff.sandbox_name)
+                .unwrap_or(false);
+            let state_tag = if agent_exists {
+                "exists"
+            } else {
+                "not created yet"
+            };
+            println!(
+                "  {marker} {} -> {} ({state_tag})",
+                agent.display_label(),
+                agent_eff.sandbox_name
+            );
+        }
+    }
+
+    let last_used_tag =
+        if project.as_ref().and_then(|p| p.last_agent.as_ref()) == Some(&effective.agent) {
+            " (last used)"
+        } else {
+            ""
+        };
+    println!(
+        "Agent:           {}{last_used_tag}",
+        effective.agent.display_label()
+    );
     println!("Sandbox name:    {}", effective.sandbox_name);
     println!(
         "Sandbox status:  {}",
@@ -322,7 +417,6 @@ pub fn show_status(paths: &AppPaths, dir: Option<&Path>) -> Result<()> {
             "not created yet"
         }
     );
-    println!("Agent:           {}", effective.agent.display_label());
     println!(
         "Git identity:    {} ({} <{}>)",
         effective.git.mode,
@@ -369,26 +463,42 @@ pub fn show_status(paths: &AppPaths, dir: Option<&Path>) -> Result<()> {
 pub fn remove_current_sandbox(
     paths: &AppPaths,
     dir: Option<&Path>,
+    agent_override: Option<Agent>,
+    remove_all: bool,
     remove_config: bool,
 ) -> Result<()> {
     let project_dir = canonicalize_project_dir(dir)?;
     let global = load_global(paths)?;
     let project = load_project(paths, &project_dir)?;
-    let effective = EffectiveConfig::resolve(
-        project_dir.clone(),
-        &global,
-        project.as_ref(),
-        &RunArgs::default(),
-    )?;
-
     let client = SbxClient::new();
-    if client.sandbox_exists(&effective.sandbox_name)? {
-        client.remove_sandbox(&effective.sandbox_name)?;
-        println!("Removed sandbox '{}'.", effective.sandbox_name);
+
+    if remove_all {
+        let agents = effective_project_agents(&global, project.as_ref());
+
+        for agent in agents {
+            let effective = EffectiveConfig::resolve(
+                project_dir.clone(),
+                &global,
+                project.as_ref(),
+                &RunArgs {
+                    agent: Some(agent),
+                    ..RunArgs::default()
+                },
+            )?;
+            remove_single_sandbox(paths, &client, &effective.sandbox_name)?;
+        }
     } else {
-        println!("Sandbox '{}' does not exist.", effective.sandbox_name);
+        let effective = EffectiveConfig::resolve(
+            project_dir.clone(),
+            &global,
+            project.as_ref(),
+            &RunArgs {
+                agent: agent_override,
+                ..RunArgs::default()
+            },
+        )?;
+        remove_single_sandbox(paths, &client, &effective.sandbox_name)?;
     }
-    delete_sandbox_state(paths, &effective.sandbox_name)?;
 
     if remove_config {
         if delete_project(paths, &project_dir)? {
@@ -397,6 +507,17 @@ pub fn remove_current_sandbox(
             println!("No per-directory configuration existed for this workspace.");
         }
     }
+    Ok(())
+}
+
+fn remove_single_sandbox(paths: &AppPaths, client: &SbxClient, sandbox_name: &str) -> Result<()> {
+    if client.sandbox_exists(sandbox_name)? {
+        client.remove_sandbox(sandbox_name)?;
+        println!("Removed sandbox '{sandbox_name}'.");
+    } else {
+        println!("Sandbox '{sandbox_name}' does not exist.");
+    }
+    delete_sandbox_state(paths, sandbox_name)?;
     Ok(())
 }
 

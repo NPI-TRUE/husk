@@ -18,8 +18,10 @@ fn main() -> Result<()> {
         Some(Command::Init(scope)) | Some(Command::Edit(scope)) => {
             init_or_edit_config(&paths, scope.global, None)
         }
-        Some(Command::Status) => show_status(&paths, None),
-        Some(Command::Rm { config }) => remove_current_sandbox(&paths, None, config),
+        Some(Command::Status { agent }) => show_status(&paths, None, agent),
+        Some(Command::Rm { agent, all, config }) => {
+            remove_current_sandbox(&paths, None, agent, all, config)
+        }
         Some(Command::Ls) => {
             let projects = list_projects(&paths)?;
             if projects.is_empty() {
@@ -30,12 +32,11 @@ fn main() -> Result<()> {
             } else {
                 for (_, proj) in projects {
                     let exists_tag = if proj.path.exists() { "ok" } else { "missing" };
-                    let agent = proj
-                        .agent
-                        .as_ref()
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| "inherit".to_string());
-                    println!("[{exists_tag}] {} (agent: {agent})", proj.path.display());
+                    println!(
+                        "[{exists_tag}] {} ({})",
+                        proj.path.display(),
+                        proj.format_agents_summary()
+                    );
                 }
             }
             Ok(())

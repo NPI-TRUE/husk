@@ -21,13 +21,14 @@ From any project directory:
 
 | Command | What it does |
 | --- | --- |
-| `husk` (or `husk run`) | Creates or attaches to the sandbox for the current directory |
-| `husk init` | Runs the setup wizard for the current directory (or `--global` for defaults) |
+| `husk` (or `husk run`) | Creates or attaches to the sandbox for the current directory (uses the last used agent by default) |
+| `husk <agent>` | Quickly runs a specific agent (e.g. `husk claude`, `husk agy`, `husk codex`) and remembers it as the project default |
+| `husk init` | Runs the setup wizard with multi-agent selection for the current directory (or `--global` for global defaults) |
 | `husk edit` | Re-opens the setup wizard pre-filled with existing values |
-| `husk status` | Shows effective config, sandbox state, and config drift |
+| `husk status` | Shows effective config, configured agents, sandbox state, and config drift |
 | `husk ls` | Lists all saved per-directory configurations |
-| `husk rm` | Removes the current directory's sandbox (`--config` also deletes its config) |
-| `husk recreate` | Destroys and recreates the current directory's sandbox from scratch |
+| `husk rm` | Removes the current directory's sandbox (`--agent <agent>`, `--all`, or `--config`) |
+| `husk recreate [agent]` | Destroys and recreates the sandbox from scratch |
 | `husk prune` | Removes saved configs for directories that no longer exist |
 | `husk inspect-bin <bin>` | Checks how host binaries would be packaged into a kit |
 | `husk auth <status\|import\|set>` | Manages host-side `sbx` credential proxy secrets safely across sandboxes |

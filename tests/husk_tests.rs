@@ -5,11 +5,12 @@ use std::path::PathBuf;
 use anyhow::Result;
 use tempfile::TempDir;
 
-use husk::cli::RunArgs;
+use clap::{CommandFactory, Parser};
+use husk::cli::{Cli, Command, RunArgs};
 use husk::config::network::{normalize_host_pattern, resolve_network};
 use husk::config::schema::{
     Agent, AntigravityConfig, EffectiveConfig, GitConfig, GitMode, GlobalConfig, NetworkMode,
-    ProjectConfig, SandboxState, derive_sandbox_name,
+    ProjectConfig, SandboxState, derive_sandbox_name, effective_project_agents,
 };
 use husk::config::store::{
     AppPaths, list_projects, load_global, load_project, prune_missing_projects, save_global,
@@ -23,7 +24,7 @@ use husk::kit::builder::{
 use husk::sbx::client::{
     build_attach_command, build_create_command, build_network_policy_commands, build_remove_command,
 };
-use husk::sbx::runner::{DriftStatus, evaluate_drift};
+use husk::sbx::runner::{DriftStatus, evaluate_drift, persist_last_used_agent};
 
 #[test]
 fn normalizes_urls_wildcards_and_cidrs() -> Result<()> {
@@ -461,4 +462,257 @@ fn detects_structural_and_network_drift() {
         evaluate_drift(None, "aaa", "bbb", Some(&kit_a)),
         DriftStatus::UnknownState
     );
+}
+
+#[test]
+fn parses_agent_shortcut_and_subcommands_unambiguously() -> Result<()> {
+    Cli::command().debug_assert();
+
+    let default_cli = Cli::try_parse_from(["husk"])?;
+    assert!(default_cli.command.is_none());
+    assert!(default_cli.run_args.requested_agent().is_none());
+
+    let agy_cli = Cli::try_parse_from(["husk", "agy", "--offline"])?;
+    assert!(agy_cli.command.is_none());
+    assert_eq!(agy_cli.run_args.target_agent, Some(Agent::Antigravity));
+    assert!(agy_cli.run_args.offline);
+
+    let flags_first = Cli::try_parse_from(["husk", "--offline", "codex"])?;
+    assert!(flags_first.command.is_none());
+    assert_eq!(flags_first.run_args.target_agent, Some(Agent::Codex));
+    assert!(flags_first.run_args.offline);
+
+    let with_agent_args = Cli::try_parse_from(["husk", "claude", "--", "--version"])?;
+    assert!(with_agent_args.command.is_none());
+    assert_eq!(with_agent_args.run_args.target_agent, Some(Agent::Claude));
+    assert_eq!(with_agent_args.run_args.agent_args, vec!["--version"]);
+
+    let forwarded_only = Cli::try_parse_from(["husk", "--", "--help"])?;
+    assert!(forwarded_only.command.is_none());
+    assert!(forwarded_only.run_args.target_agent.is_none());
+    assert_eq!(forwarded_only.run_args.agent_args, vec!["--help"]);
+
+    let run_sub = Cli::try_parse_from(["husk", "run", "agy"])?;
+    assert!(matches!(
+        run_sub.command,
+        Some(Command::Run(RunArgs {
+            target_agent: Some(Agent::Antigravity),
+            ..
+        }))
+    ));
+
+    let recreate_sub = Cli::try_parse_from(["husk", "recreate", "claude"])?;
+    assert!(matches!(
+        recreate_sub.command,
+        Some(Command::Recreate(RunArgs {
+            target_agent: Some(Agent::Claude),
+            ..
+        }))
+    ));
+
+    let status_sub = Cli::try_parse_from(["husk", "status", "-a", "codex"])?;
+    assert!(matches!(
+        status_sub.command,
+        Some(Command::Status {
+            agent: Some(Agent::Codex)
+        })
+    ));
+
+    let rm_all = Cli::try_parse_from(["husk", "rm", "--all", "--config"])?;
+    assert!(matches!(
+        rm_all.command,
+        Some(Command::Rm {
+            agent: None,
+            all: true,
+            config: true
+        })
+    ));
+
+    assert!(Cli::try_parse_from(["husk", "agy", "--agent", "claude"]).is_err());
+    Ok(())
+}
+
+#[test]
+fn resolves_multi_agent_projects_with_last_used_default_and_typo_protection() -> Result<()> {
+    let global = GlobalConfig {
+        default_agent: Agent::Claude,
+        ..Default::default()
+    };
+    let project_path = PathBuf::from("/tmp/multi-agent-app");
+    let mut project = ProjectConfig::new(project_path.clone());
+    project.agents = vec![Agent::Claude, Agent::Antigravity];
+    project.sandbox_name = Some("custom-proj".to_string());
+
+    let eff_initial = EffectiveConfig::resolve(
+        project_path.clone(),
+        &global,
+        Some(&project),
+        &RunArgs::default(),
+    )?;
+    assert_eq!(eff_initial.agent, Agent::Claude);
+    assert_eq!(eff_initial.sandbox_name, "custom-proj-claude");
+    assert_eq!(
+        project.format_agents_summary(),
+        "agents: *claude, antigravity"
+    );
+
+    assert!(project.record_used_agent(&Agent::Antigravity));
+    assert!(!project.record_used_agent(&Agent::Antigravity));
+    assert_eq!(
+        project.format_agents_summary(),
+        "agents: claude, *antigravity"
+    );
+
+    let eff_last_used = EffectiveConfig::resolve(
+        project_path.clone(),
+        &global,
+        Some(&project),
+        &RunArgs::default(),
+    )?;
+    assert_eq!(eff_last_used.agent, Agent::Antigravity);
+    assert_eq!(eff_last_used.sandbox_name, "custom-proj-antigravity");
+
+    let typo_cli = RunArgs {
+        target_agent: Some(Agent::Custom("cluade".to_string())),
+        ..RunArgs::default()
+    };
+    assert!(
+        EffectiveConfig::resolve(project_path.clone(), &global, Some(&project), &typo_cli).is_err()
+    );
+
+    let explicit_custom = RunArgs {
+        agent: Some(Agent::Custom("my-agent".to_string())),
+        ..RunArgs::default()
+    };
+    let eff_custom = EffectiveConfig::resolve(
+        project_path.clone(),
+        &global,
+        Some(&project),
+        &explicit_custom,
+    )?;
+    assert_eq!(eff_custom.agent, Agent::Custom("my-agent".to_string()));
+
+    project.record_used_agent(&Agent::Custom("my-agent".to_string()));
+    let shortcut_custom = RunArgs {
+        target_agent: Some(Agent::Custom("my-agent".to_string())),
+        ..RunArgs::default()
+    };
+    let eff_shortcut_custom =
+        EffectiveConfig::resolve(project_path, &global, Some(&project), &shortcut_custom)?;
+    assert_eq!(
+        eff_shortcut_custom.agent,
+        Agent::Custom("my-agent".to_string())
+    );
+    Ok(())
+}
+
+#[test]
+fn persists_last_used_agent_and_migrates_legacy_project_config() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let paths = AppPaths::from_roots(tmp.path().join("cfg"), tmp.path().join("cache"));
+    let proj_dir = tmp.path().join("repo");
+    fs::create_dir_all(&proj_dir)?;
+
+    persist_last_used_agent(&paths, &proj_dir, None, &Agent::Claude, false)?;
+    assert!(load_project(&paths, &proj_dir)?.is_none());
+
+    persist_last_used_agent(&paths, &proj_dir, None, &Agent::Antigravity, true)?;
+    let created = load_project(&paths, &proj_dir)?
+        .ok_or_else(|| anyhow::anyhow!("expected project config to be created"))?;
+    assert!(created.agents.is_empty());
+    assert_eq!(created.last_agent, Some(Agent::Antigravity));
+    assert_eq!(created.default_agent(), Some(Agent::Antigravity));
+
+    let global_multi = GlobalConfig {
+        default_agent: Agent::Claude,
+        default_agents: vec![Agent::Claude, Agent::Antigravity, Agent::Codex],
+        ..Default::default()
+    };
+    assert_eq!(
+        effective_project_agents(&global_multi, Some(&created)),
+        vec![Agent::Claude, Agent::Antigravity, Agent::Codex]
+    );
+
+    let legacy_dir = tmp.path().join("legacy-repo");
+    fs::create_dir_all(&legacy_dir)?;
+    let mut legacy = ProjectConfig::new(legacy_dir.clone());
+    legacy.agent = Some(Agent::Codex);
+    save_project(&paths, &legacy)?;
+
+    let loaded_legacy = load_project(&paths, &legacy_dir)?
+        .ok_or_else(|| anyhow::anyhow!("expected legacy project config"))?;
+    assert_eq!(loaded_legacy.configured_agents(), vec![Agent::Codex]);
+    assert_eq!(loaded_legacy.default_agent(), Some(Agent::Codex));
+
+    persist_last_used_agent(
+        &paths,
+        &legacy_dir,
+        Some(loaded_legacy),
+        &Agent::Claude,
+        true,
+    )?;
+    let migrated = load_project(&paths, &legacy_dir)?
+        .ok_or_else(|| anyhow::anyhow!("expected migrated project config"))?;
+    assert_eq!(migrated.agent, None);
+    assert_eq!(migrated.agents, vec![Agent::Codex, Agent::Claude]);
+    assert_eq!(migrated.last_agent, Some(Agent::Claude));
+    assert_eq!(migrated.default_agent(), Some(Agent::Claude));
+    Ok(())
+}
+
+#[test]
+fn supports_global_multi_agent_defaults_and_inheritance() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let paths = AppPaths::from_roots(tmp.path().join("cfg"), tmp.path().join("cache"));
+
+    let global = GlobalConfig {
+        default_agent: Agent::Antigravity,
+        default_agents: vec![
+            Agent::Antigravity,
+            Agent::Claude,
+            Agent::Custom("corp-agent".to_string()),
+        ],
+        ..Default::default()
+    };
+    save_global(&paths, &global)?;
+    let loaded = load_global(&paths)?;
+    assert_eq!(loaded, global);
+    assert_eq!(
+        loaded.configured_agents(),
+        vec![
+            Agent::Antigravity,
+            Agent::Claude,
+            Agent::Custom("corp-agent".to_string()),
+        ]
+    );
+    assert_eq!(loaded.effective_default_agent(), Agent::Antigravity);
+
+    let eff_default =
+        EffectiveConfig::resolve(tmp.path().to_path_buf(), &loaded, None, &RunArgs::default())?;
+    assert_eq!(eff_default.agent, Agent::Antigravity);
+
+    let eff_custom_shortcut = EffectiveConfig::resolve(
+        tmp.path().to_path_buf(),
+        &loaded,
+        None,
+        &RunArgs {
+            target_agent: Some(Agent::Custom("corp-agent".to_string())),
+            ..RunArgs::default()
+        },
+    )?;
+    assert_eq!(
+        eff_custom_shortcut.agent,
+        Agent::Custom("corp-agent".to_string())
+    );
+
+    let mut fallback_global = GlobalConfig {
+        default_agent: Agent::Shell,
+        default_agents: vec![Agent::Codex, Agent::Claude],
+        ..Default::default()
+    };
+    assert_eq!(fallback_global.effective_default_agent(), Agent::Codex);
+    fallback_global.default_agents.clear();
+    assert_eq!(fallback_global.configured_agents(), vec![Agent::Shell]);
+    assert_eq!(fallback_global.effective_default_agent(), Agent::Shell);
+    Ok(())
 }

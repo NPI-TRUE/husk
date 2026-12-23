@@ -68,6 +68,10 @@ impl Agent {
     pub fn is_antigravity(&self) -> bool {
         matches!(self, Self::Antigravity)
     }
+
+    pub fn is_builtin(&self) -> bool {
+        !matches!(self, Self::Custom(_))
+    }
 }
 
 impl fmt::Display for Agent {
@@ -262,6 +266,8 @@ fn default_true() -> bool {
 pub struct GlobalConfig {
     #[serde(default = "default_agent")]
     pub default_agent: Agent,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_agents: Vec<Agent>,
     #[serde(default)]
     pub git: GitConfig,
     #[serde(default)]
@@ -282,6 +288,7 @@ impl Default for GlobalConfig {
     fn default() -> Self {
         Self {
             default_agent: default_agent(),
+            default_agents: Vec::new(),
             git: GitConfig::default(),
             network: NetworkConfig::default(),
             kit: KitConfig::default(),
@@ -289,6 +296,59 @@ impl Default for GlobalConfig {
             antigravity: AntigravityConfig::default(),
         }
     }
+}
+
+impl GlobalConfig {
+    /// Returns all globally configured agents, falling back to `default_agent` when `default_agents` is empty.
+    pub fn configured_agents(&self) -> Vec<Agent> {
+        let mut list = Vec::new();
+        for agent in &self.default_agents {
+            if !list.contains(agent) {
+                list.push(agent.clone());
+            }
+        }
+        if list.is_empty() {
+            list.push(self.default_agent.clone());
+        }
+        list
+    }
+
+    /// Returns the effective fallback agent from global configuration.
+    pub fn effective_default_agent(&self) -> Agent {
+        if self.default_agents.is_empty() || self.default_agents.contains(&self.default_agent) {
+            self.default_agent.clone()
+        } else {
+            self.default_agents
+                .first()
+                .cloned()
+                .unwrap_or_else(|| self.default_agent.clone())
+        }
+    }
+}
+
+/// Returns all effective agents for a project, inheriting global `default_agents`
+/// when the project has not defined an explicit agent list.
+pub fn effective_project_agents(
+    global: &GlobalConfig,
+    project: Option<&ProjectConfig>,
+) -> Vec<Agent> {
+    let mut list = match project {
+        Some(proj) => {
+            let configured = proj.configured_agents();
+            if configured.is_empty() {
+                global.configured_agents()
+            } else {
+                configured
+            }
+        }
+        None => global.configured_agents(),
+    };
+    if let Some(last) = project.and_then(|p| p.last_agent.as_ref())
+        && !list.contains(last)
+    {
+        list.push(last.clone());
+    }
+    list
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -344,6 +404,10 @@ pub struct ProjectConfig {
     pub sandbox_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<Agent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<Agent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_agent: Option<Agent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<GitConfig>,
     #[serde(default)]
@@ -362,11 +426,87 @@ impl ProjectConfig {
             path,
             sandbox_name: None,
             agent: None,
+            agents: Vec::new(),
+            last_agent: None,
             git: None,
             network: ProjectNetworkOverride::default(),
             kit: ProjectKitOverride::default(),
             sandbox: ProjectSandboxOverride::default(),
             antigravity: None,
+        }
+    }
+
+    /// Returns all agents configured for this project, preserving order and deduplicating.
+    pub fn configured_agents(&self) -> Vec<Agent> {
+        let mut list = Vec::new();
+        for agent in &self.agents {
+            if !list.contains(agent) {
+                list.push(agent.clone());
+            }
+        }
+        if let Some(legacy) = &self.agent
+            && !list.contains(legacy)
+        {
+            list.push(legacy.clone());
+        }
+        list
+    }
+
+    /// Returns the default agent for this project (last used takes precedence).
+    pub fn default_agent(&self) -> Option<Agent> {
+        if let Some(last) = &self.last_agent {
+            return Some(last.clone());
+        }
+        self.agents.first().cloned().or_else(|| self.agent.clone())
+    }
+
+    /// Records an agent as used for this project, adding it to `agents` if missing and
+    /// updating `last_agent`. Returns `true` if the configuration changed.
+    pub fn record_used_agent(&mut self, agent: &Agent) -> bool {
+        let mut changed = false;
+
+        if let Some(legacy) = self.agent.take() {
+            if !self.agents.contains(&legacy) {
+                self.agents.push(legacy);
+            }
+            changed = true;
+        }
+
+        if !self.agents.contains(agent) {
+            self.agents.push(agent.clone());
+            changed = true;
+        }
+
+        if self.last_agent.as_ref() != Some(agent) {
+            self.last_agent = Some(agent.clone());
+            changed = true;
+        }
+
+        changed
+    }
+
+    pub fn format_agents_summary(&self) -> String {
+        let configured = self.configured_agents();
+        let default = self.default_agent();
+        match configured.as_slice() {
+            [] => match default {
+                Some(agent) => format!("agent: {agent}"),
+                None => "agent: inherit".to_string(),
+            },
+            [single] => format!("agent: {single}"),
+            many => {
+                let parts: Vec<String> = many
+                    .iter()
+                    .map(|agent| {
+                        if default.as_ref() == Some(agent) {
+                            format!("*{agent}")
+                        } else {
+                            agent.to_string()
+                        }
+                    })
+                    .collect();
+                format!("agents: {}", parts.join(", "))
+            }
         }
     }
 }
@@ -400,16 +540,48 @@ impl EffectiveConfig {
         project: Option<&ProjectConfig>,
         cli: &RunArgs,
     ) -> Result<Self> {
+        if let Some(target) = &cli.target_agent
+            && !target.is_builtin()
+        {
+            let known_custom = global.default_agent == *target
+                || global.configured_agents().contains(target)
+                || project.is_some_and(|p| {
+                    p.configured_agents().contains(target) || p.last_agent.as_ref() == Some(target)
+                });
+            if !known_custom {
+                let known = BUILTIN_AGENTS
+                    .iter()
+                    .map(Agent::display_label)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!(
+                    "unknown command or agent '{}'. Known agents: {known}. Use `--agent {}` to run a custom agent.",
+                    target.as_str(),
+                    target.as_str()
+                );
+            }
+        }
+
         let agent = cli
-            .agent
-            .clone()
-            .or_else(|| project.and_then(|p| p.agent.clone()))
-            .unwrap_or_else(|| global.default_agent.clone());
+            .requested_agent()
+            .cloned()
+            .or_else(|| project.and_then(ProjectConfig::default_agent))
+            .unwrap_or_else(|| global.effective_default_agent());
 
         let sandbox_name = cli
             .name
             .clone()
-            .or_else(|| project.and_then(|p| p.sandbox_name.clone()))
+            .or_else(|| {
+                let custom = project.and_then(|p| p.sandbox_name.as_deref())?;
+                let configured = effective_project_agents(global, project);
+                let single_matching =
+                    configured.len() <= 1 && configured.first().is_none_or(|only| only == &agent);
+                if single_matching {
+                    Some(custom.to_string())
+                } else {
+                    Some(derive_custom_sandbox_name(custom, &agent))
+                }
+            })
             .unwrap_or_else(|| derive_sandbox_name(&agent, &project_path));
 
         let git = project
@@ -619,6 +791,26 @@ pub fn derive_sandbox_name(agent: &Agent, project_path: &Path) -> String {
         format!("{prefix}ws{suffix}")
     } else {
         format!("{prefix}{trimmed_dir}{suffix}")
+    }
+}
+
+/// Derives a per-agent sandbox name from a project-level custom sandbox name.
+pub fn derive_custom_sandbox_name(base: &str, agent: &Agent) -> String {
+    let sanitized_base = sanitize_slug(base);
+    let sanitized_agent = sanitize_slug(agent.as_str());
+    let suffix = format!("-{sanitized_agent}");
+    let max_base_len = 63usize.saturating_sub(suffix.len());
+    let trimmed_base = sanitized_base
+        .chars()
+        .take(max_base_len)
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+
+    if trimmed_base.is_empty() {
+        format!("husk{suffix}")
+    } else {
+        format!("{trimmed_base}{suffix}")
     }
 }
 

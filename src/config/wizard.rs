@@ -8,7 +8,7 @@ use crate::config::network::{ANTIGRAVITY_PRESET_NAME, default_presets, normalize
 use crate::config::schema::{
     Agent, AntigravityConfig, BUILTIN_AGENTS, FileMapping, GitConfig, GitMode, GlobalConfig,
     KitConfig, NetworkConfig, NetworkMode, ProjectConfig, ProjectKitOverride,
-    ProjectNetworkOverride, ProjectSandboxOverride, SandboxConfig,
+    ProjectNetworkOverride, ProjectSandboxOverride, SandboxConfig, effective_project_agents,
 };
 use crate::inspect::binary::inspect_binary;
 use crate::inspect::git::detect_host_git_identity;
@@ -17,15 +17,26 @@ use crate::kit::builder::parse_file_mapping;
 pub fn run_global_wizard(initial: &GlobalConfig, cwd: &Path) -> Result<GlobalConfig> {
     println!("=== husk global configuration ===\n");
 
-    let default_agent = prompt_agent(&initial.default_agent)?;
-    let antigravity = if default_agent.is_antigravity() {
+    let current_agents = initial.configured_agents();
+    let default_agents = prompt_agents(
+        "Default agents for projects (Space to toggle, Enter to confirm):",
+        &current_agents,
+    )?;
+    let default_agent = if default_agents.contains(&initial.default_agent) {
+        initial.default_agent.clone()
+    } else {
+        default_agents.first().cloned().unwrap_or(Agent::Claude)
+    };
+    let has_antigravity = default_agents.iter().any(Agent::is_antigravity);
+
+    let antigravity = if has_antigravity {
         prompt_antigravity(&initial.antigravity)?
     } else {
         initial.antigravity.clone()
     };
 
     let git = prompt_git(&initial.git, cwd)?;
-    let network = prompt_network(&initial.network, &default_agent)?;
+    let network = prompt_network(&initial.network, has_antigravity)?;
     let binaries = prompt_binaries(
         "Default host binaries to inject into kits (comma-separated, optional):",
         &initial.kit.binaries,
@@ -55,6 +66,7 @@ pub fn run_global_wizard(initial: &GlobalConfig, cwd: &Path) -> Result<GlobalCon
 
     Ok(GlobalConfig {
         default_agent,
+        default_agents,
         git,
         network,
         kit: KitConfig {
@@ -74,12 +86,14 @@ pub fn run_project_wizard(
 ) -> Result<ProjectConfig> {
     println!("=== husk configuration for {} ===\n", cwd.display());
 
-    let current_agent = existing
-        .and_then(|p| p.agent.clone())
-        .unwrap_or_else(|| global.default_agent.clone());
-    let agent = prompt_agent(&current_agent)?;
+    let current_agents = effective_project_agents(global, existing);
+    let agents = prompt_agents(
+        "Agents for this project (Space to toggle, Enter to confirm):",
+        &current_agents,
+    )?;
+    let has_antigravity = agents.iter().any(Agent::is_antigravity);
 
-    let antigravity = if agent.is_antigravity() {
+    let antigravity = if has_antigravity {
         let base_ag = existing
             .and_then(|p| p.antigravity.clone())
             .unwrap_or_else(|| global.antigravity.clone());
@@ -112,7 +126,7 @@ pub fn run_project_wizard(
         }
         base_net.deny.extend(p.network.deny.iter().cloned());
     }
-    let chosen_net = prompt_network(&base_net, &agent)?;
+    let chosen_net = prompt_network(&base_net, has_antigravity)?;
 
     let current_bins = existing
         .and_then(|p| p.kit.binaries.clone())
@@ -195,9 +209,13 @@ pub fn run_project_wizard(
         };
     }
 
+    let existing_last = existing.and_then(|p| p.last_agent.clone());
+
     let mut project = ProjectConfig::new(cwd.to_path_buf());
     project.sandbox_name = sandbox_name;
-    project.agent = Some(agent);
+    project.agent = None;
+    project.last_agent = existing_last.filter(|a| agents.contains(a));
+    project.agents = agents;
     project.git = Some(git);
     project.network = ProjectNetworkOverride {
         mode: Some(chosen_net.mode),
@@ -219,23 +237,37 @@ pub fn run_project_wizard(
     Ok(project)
 }
 
-fn prompt_agent(default: &Agent) -> Result<Agent> {
-    let options: Vec<String> = BUILTIN_AGENTS.iter().map(Agent::display_label).collect();
-    let default_idx = BUILTIN_AGENTS
-        .iter()
-        .position(|a| a == default)
-        .unwrap_or(0);
+fn prompt_agents(prompt: &str, defaults: &[Agent]) -> Result<Vec<Agent>> {
+    let mut candidates: Vec<Agent> = BUILTIN_AGENTS.to_vec();
+    for agent in defaults {
+        if !candidates.contains(agent) {
+            candidates.push(agent.clone());
+        }
+    }
 
-    let chosen = Select::new("Agent to run inside the sandbox:", options)
-        .with_starting_cursor(default_idx)
-        .prompt()?;
-
-    let agent = BUILTIN_AGENTS
+    let options: Vec<String> = candidates.iter().map(Agent::display_label).collect();
+    let default_indices: Vec<usize> = candidates
         .iter()
-        .find(|a| a.display_label() == chosen)
-        .cloned()
-        .unwrap_or(Agent::Claude);
-    Ok(agent)
+        .enumerate()
+        .filter_map(|(i, agent)| defaults.contains(agent).then_some(i))
+        .collect();
+
+    loop {
+        let chosen = MultiSelect::new(prompt, options.clone())
+            .with_default(&default_indices)
+            .prompt()?;
+
+        let selected: Vec<Agent> = candidates
+            .iter()
+            .filter(|a| chosen.contains(&a.display_label()))
+            .cloned()
+            .collect();
+
+        if !selected.is_empty() {
+            return Ok(selected);
+        }
+        println!("Please select at least one agent.\n");
+    }
 }
 
 fn prompt_antigravity(current: &AntigravityConfig) -> Result<AntigravityConfig> {
@@ -373,7 +405,7 @@ fn prompt_git(current: &GitConfig, cwd: &Path) -> Result<GitConfig> {
     }
 }
 
-fn prompt_network(current: &NetworkConfig, agent: &Agent) -> Result<NetworkConfig> {
+fn prompt_network(current: &NetworkConfig, has_antigravity: bool) -> Result<NetworkConfig> {
     let options = vec![
         "Presets (select from GitHub, Rust, npm, PyPI, Go, AI, Antigravity)",
         "Custom domains / URLs",
@@ -427,7 +459,7 @@ fn prompt_network(current: &NetworkConfig, agent: &Agent) -> Result<NetworkConfi
             .enumerate()
             .filter_map(|(i, name)| {
                 let selected = current.presets.contains(name)
-                    || (agent.is_antigravity() && name == ANTIGRAVITY_PRESET_NAME);
+                    || (has_antigravity && name == ANTIGRAVITY_PRESET_NAME);
                 selected.then_some(i)
             })
             .collect();
