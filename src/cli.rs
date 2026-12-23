@@ -49,14 +49,17 @@ pub enum Command {
         dry_run: bool,
     },
 
-    /// Remove the sandbox associated with the current directory
+    /// Open an interactive bash shell inside the project's sandbox VM
+    Bash(BashArgs),
+
+    /// Remove all sandboxes associated with the current directory (or a single agent with `--agent`)
     Rm {
-        /// Agent sandbox to remove (defaults to the last used / active agent)
+        /// Remove only the sandbox for a specific agent instead of all project sandboxes
         #[arg(short, long, conflicts_with = "all")]
         agent: Option<Agent>,
 
-        /// Remove sandboxes for all agents configured in this project
-        #[arg(long)]
+        /// Remove sandboxes for all agents in this project (default behavior)
+        #[arg(long, hide = true)]
         all: bool,
 
         /// Also delete the saved per-directory configuration
@@ -109,6 +112,35 @@ pub struct ScopeArgs {
     /// Target the global configuration (~/.config/husk/config.toml) instead of the current directory
     #[arg(short, long)]
     pub global: bool,
+}
+
+#[derive(Debug, Args, Default, Clone)]
+pub struct BashArgs {
+    /// Agent whose sandbox VM to open (defaults to the active/existing project sandbox)
+    #[arg(value_name = "AGENT", conflicts_with = "agent")]
+    pub target_agent: Option<Agent>,
+
+    /// Override the agent whose sandbox VM to open
+    #[arg(short, long)]
+    pub agent: Option<Agent>,
+
+    /// Username or UID to run bash as inside the sandbox (e.g. root)
+    #[arg(short, long)]
+    pub user: Option<String>,
+
+    /// Target workspace directory (defaults to current working directory)
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
+
+    /// Extra arguments forwarded to bash after `--`
+    #[arg(last = true)]
+    pub bash_args: Vec<String>,
+}
+
+impl BashArgs {
+    pub fn requested_agent(&self) -> Option<&Agent> {
+        self.agent.as_ref().or(self.target_agent.as_ref())
+    }
 }
 
 #[derive(Debug, Args, Default, Clone)]

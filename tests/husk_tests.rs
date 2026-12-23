@@ -7,16 +7,16 @@ use anyhow::Result;
 use tempfile::TempDir;
 
 use clap::{CommandFactory, Parser};
-use husk::cli::{Cli, Command, RunArgs};
+use husk::cli::{BashArgs, Cli, Command, RunArgs};
 use husk::config::network::{normalize_host_pattern, resolve_network};
 use husk::config::schema::{
     Agent, AntigravityConfig, EffectiveConfig, GitConfig, GitMode, GlobalConfig, ManagedMcpRecord,
-    ManagedMcpRegistry, NetworkMode, ProjectConfig, SandboxState, derive_sandbox_name,
-    effective_project_agents,
+    ManagedMcpRegistry, NetworkMode, ProjectConfig, SandboxState, derive_custom_sandbox_name,
+    derive_sandbox_name, effective_project_agents, match_derived_project_sandbox,
 };
 use husk::config::store::{
-    AppPaths, list_projects, load_global, load_project, prune_missing_projects, save_global,
-    save_project,
+    AppPaths, list_project_sandbox_states, list_projects, load_global, load_project,
+    prune_missing_projects, save_global, save_mcp_registry, save_project, save_sandbox_state,
 };
 use husk::inspect::binary::{BinaryKind, inspect_binary, inspect_resolved_path};
 use husk::inspect::git::GitIdentity;
@@ -29,11 +29,12 @@ use husk::kit::builder::{
     stage_host_skills_from_items,
 };
 use husk::sbx::client::{
-    build_attach_command, build_create_command, build_mcp_add_command,
+    build_attach_command, build_bash_command, build_create_command, build_mcp_add_command,
     build_network_policy_commands, build_remove_command,
 };
 use husk::sbx::runner::{
-    DriftStatus, McpSyncAction, evaluate_drift, persist_last_used_agent, plan_mcp_sync,
+    DriftStatus, McpSyncAction, collect_project_sandbox_candidates, evaluate_drift,
+    persist_last_used_agent, plan_mcp_sync, resolve_existing_project_sandboxes,
 };
 
 #[test]
@@ -536,6 +537,26 @@ fn parses_agent_shortcut_and_subcommands_unambiguously() -> Result<()> {
         })
     ));
 
+    let rm_default = Cli::try_parse_from(["husk", "rm"])?;
+    assert!(matches!(
+        rm_default.command,
+        Some(Command::Rm {
+            agent: None,
+            all: false,
+            config: false
+        })
+    ));
+
+    let rm_single = Cli::try_parse_from(["husk", "rm", "--agent", "claude"])?;
+    assert!(matches!(
+        rm_single.command,
+        Some(Command::Rm {
+            agent: Some(Agent::Claude),
+            all: false,
+            config: false
+        })
+    ));
+
     let rm_all = Cli::try_parse_from(["husk", "rm", "--all", "--config"])?;
     assert!(matches!(
         rm_all.command,
@@ -546,6 +567,33 @@ fn parses_agent_shortcut_and_subcommands_unambiguously() -> Result<()> {
         })
     ));
 
+    assert!(Cli::try_parse_from(["husk", "rm", "--agent", "claude", "--all"]).is_err());
+
+    let bash_default = Cli::try_parse_from(["husk", "bash"])?;
+    assert!(matches!(
+        bash_default.command,
+        Some(Command::Bash(BashArgs {
+            target_agent: None,
+            agent: None,
+            user: None,
+            ..
+        }))
+    ));
+
+    let bash_agent_and_args =
+        Cli::try_parse_from(["husk", "bash", "agy", "-u", "root", "--", "-c", "ls -la"])?;
+    assert!(matches!(
+        bash_agent_and_args.command,
+        Some(Command::Bash(BashArgs {
+            target_agent: Some(Agent::Antigravity),
+            agent: None,
+            user: Some(ref u),
+            ref bash_args,
+            ..
+        })) if u == "root" && bash_args == &vec!["-c".to_string(), "ls -la".to_string()]
+    ));
+
+    assert!(Cli::try_parse_from(["husk", "bash", "agy", "--agent", "claude"]).is_err());
     assert!(Cli::try_parse_from(["husk", "agy", "--agent", "claude"]).is_err());
     Ok(())
 }
@@ -1056,5 +1104,162 @@ fn plans_and_renders_sbx_mcp_commands_and_antigravity_startup_hook() -> Result<(
     )?;
     assert!(!eff_no_sync.sync.skills);
     assert!(!eff_no_sync.sync.mcp);
+    Ok(())
+}
+
+#[test]
+fn builds_sbx_bash_exec_command_for_tty_and_non_tty() {
+    let project_path = PathBuf::from("/workspace/demo");
+
+    let interactive = build_bash_command("husk-claude-demo-123456", &project_path, None, true, &[]);
+    assert_eq!(
+        interactive.args,
+        vec![
+            "exec",
+            "-i",
+            "-t",
+            "-w",
+            "/workspace/demo",
+            "husk-claude-demo-123456",
+            "bash",
+        ]
+    );
+
+    let non_tty = build_bash_command(
+        "husk-antigravity-demo-123456",
+        &project_path,
+        Some("root"),
+        false,
+        &["-c".to_string(), "echo hello".to_string()],
+    );
+    assert_eq!(
+        non_tty.args,
+        vec![
+            "exec",
+            "-i",
+            "-w",
+            "/workspace/demo",
+            "-u",
+            "root",
+            "husk-antigravity-demo-123456",
+            "bash",
+            "-c",
+            "echo hello",
+        ]
+    );
+}
+
+#[test]
+fn matches_and_discovers_all_project_sandboxes_across_agents_and_states() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let paths = AppPaths::from_roots(tmp.path().join("cfg"), tmp.path().join("cache"));
+    let project_a = tmp.path().join("my_app");
+    let project_b = tmp.path().join("other").join("my_app");
+    fs::create_dir_all(&project_a)?;
+    fs::create_dir_all(&project_b)?;
+
+    let claude_a = derive_sandbox_name(&Agent::Claude, &project_a);
+    let agy_a = derive_sandbox_name(&Agent::Antigravity, &project_a);
+    let codex_a = derive_sandbox_name(&Agent::Codex, &project_a);
+    let custom_agent_a = derive_sandbox_name(&Agent::Custom("corp-bot".to_string()), &project_a);
+    let docker_agent_a = derive_sandbox_name(&Agent::DockerAgent, &project_a);
+    let claude_b = derive_sandbox_name(&Agent::Claude, &project_b);
+
+    assert_eq!(
+        match_derived_project_sandbox(&claude_a, &project_a),
+        Some(Agent::Claude)
+    );
+    assert_eq!(
+        match_derived_project_sandbox(&docker_agent_a, &project_a),
+        Some(Agent::DockerAgent)
+    );
+    assert_eq!(
+        match_derived_project_sandbox(&custom_agent_a, &project_a),
+        Some(Agent::Custom("corp-bot".to_string()))
+    );
+    assert_eq!(match_derived_project_sandbox(&claude_b, &project_a), None);
+    assert_eq!(
+        match_derived_project_sandbox("unrelated-sandbox", &project_a),
+        None
+    );
+
+    let long_dir = PathBuf::from(
+        "/a/very_long_directory_name_that_would_definitely_exceed_sixty_three_characters_easily",
+    );
+    let long_custom = derive_sandbox_name(&Agent::Custom("my-agent".to_string()), &long_dir);
+    assert_eq!(
+        match_derived_project_sandbox(&long_custom, &long_dir),
+        Some(Agent::Custom("my-agent".to_string()))
+    );
+
+    save_mcp_registry(&paths, &ManagedMcpRegistry::default())?;
+    save_sandbox_state(
+        &paths,
+        &SandboxState {
+            sandbox_name: "manual-override-sbx".to_string(),
+            project_path: project_a.clone(),
+            structural_hash: "s1".to_string(),
+            network_hash: "n1".to_string(),
+            kit_dir: None,
+            mcp_servers: Vec::new(),
+        },
+    )?;
+    save_sandbox_state(
+        &paths,
+        &SandboxState {
+            sandbox_name: claude_b.clone(),
+            project_path: project_b.clone(),
+            structural_hash: "s2".to_string(),
+            network_hash: "n2".to_string(),
+            kit_dir: None,
+            mcp_servers: Vec::new(),
+        },
+    )?;
+
+    let tracked_a = list_project_sandbox_states(&paths, &project_a)?;
+    assert_eq!(tracked_a.len(), 1);
+    assert_eq!(tracked_a[0].sandbox_name, "manual-override-sbx");
+
+    let global = GlobalConfig {
+        default_agent: Agent::Claude,
+        ..Default::default()
+    };
+    let mut proj_cfg = ProjectConfig::new(project_a.clone());
+    proj_cfg.last_agent = Some(Agent::Antigravity);
+    proj_cfg.sandbox_name = Some("custom-proj".to_string());
+    let custom_proj_agy = derive_custom_sandbox_name("custom-proj", &Agent::Antigravity);
+
+    let candidates =
+        collect_project_sandbox_candidates(&project_a, &global, Some(&proj_cfg), &tracked_a)?;
+
+    let existing = BTreeSet::from([
+        claude_a.clone(),
+        agy_a.clone(),
+        codex_a.clone(),
+        custom_agent_a.clone(),
+        custom_proj_agy.clone(),
+        "custom-proj".to_string(),
+        "manual-override-sbx".to_string(),
+        claude_b.clone(),
+        "unrelated-sbx".to_string(),
+    ]);
+
+    let resolved = resolve_existing_project_sandboxes(&project_a, &candidates, &existing);
+    let resolved_names: Vec<&str> = resolved.iter().map(|c| c.sandbox_name.as_str()).collect();
+
+    // Active/last-used agent sandbox must be first for bash selection.
+    assert_eq!(
+        resolved_names.first().copied(),
+        Some(custom_proj_agy.as_str())
+    );
+    assert!(resolved_names.contains(&claude_a.as_str()));
+    assert!(resolved_names.contains(&agy_a.as_str()));
+    assert!(resolved_names.contains(&codex_a.as_str()));
+    assert!(resolved_names.contains(&custom_agent_a.as_str()));
+    assert!(resolved_names.contains(&"custom-proj"));
+    assert!(resolved_names.contains(&"manual-override-sbx"));
+    assert!(!resolved_names.contains(&claude_b.as_str()));
+    assert!(!resolved_names.contains(&"unrelated-sbx"));
+    assert_eq!(resolved_names.len(), 7);
     Ok(())
 }

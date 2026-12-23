@@ -5,7 +5,9 @@ use husk::cli::{AuthCommand, Cli, Command};
 use husk::config::store::{AppPaths, list_projects, prune_missing_projects};
 use husk::inspect::binary::inspect_binary;
 use husk::sbx::client::SbxClient;
-use husk::sbx::runner::{init_or_edit_config, remove_current_sandbox, run_sandbox, show_status};
+use husk::sbx::runner::{
+    init_or_edit_config, open_project_bash, remove_current_sandbox, run_sandbox, show_status,
+};
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -18,10 +20,13 @@ fn main() -> Result<()> {
         Some(Command::Init(scope)) | Some(Command::Edit(scope)) => {
             init_or_edit_config(&paths, scope.global, None)
         }
+        Some(Command::Bash(args)) => open_project_bash(&paths, &args),
         Some(Command::Status { agent }) => show_status(&paths, None, agent),
-        Some(Command::Rm { agent, all, config }) => {
-            remove_current_sandbox(&paths, None, agent, all, config)
-        }
+        Some(Command::Rm {
+            agent,
+            all: _,
+            config,
+        }) => remove_current_sandbox(&paths, None, agent, config),
         Some(Command::Ls) => {
             let projects = list_projects(&paths)?;
             if projects.is_empty() {

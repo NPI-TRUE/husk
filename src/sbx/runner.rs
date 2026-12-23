@@ -2,19 +2,20 @@ use std::collections::BTreeSet;
 use std::io::IsTerminal;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use inquire::Select;
 
-use crate::cli::RunArgs;
+use crate::cli::{BashArgs, RunArgs};
 use crate::config::network::resolve_network;
 use crate::config::schema::{
-    Agent, EffectiveConfig, ManagedMcpRecord, ManagedMcpRegistry, ProjectConfig, SandboxState,
-    effective_project_agents,
+    Agent, BUILTIN_AGENTS, EffectiveConfig, GlobalConfig, ManagedMcpRecord, ManagedMcpRegistry,
+    ProjectConfig, SandboxState, derive_custom_sandbox_name, derive_sandbox_name,
+    effective_project_agents, match_derived_project_sandbox,
 };
 use crate::config::store::{
     AppPaths, canonicalize_project_dir, delete_project, delete_sandbox_state, global_exists,
-    load_global, load_mcp_registry, load_project, load_sandbox_state, save_global,
-    save_mcp_registry, save_project, save_sandbox_state,
+    list_project_sandbox_states, load_global, load_mcp_registry, load_project, load_sandbox_state,
+    save_global, save_mcp_registry, save_project, save_sandbox_state,
 };
 use crate::config::wizard::{run_global_wizard, run_project_wizard};
 use crate::inspect::git::resolve_git_identity;
@@ -24,8 +25,8 @@ use crate::inspect::host_sync::{
 };
 use crate::kit::builder::{build_kit, stage_antigravity_binary, stage_host_skills};
 use crate::sbx::client::{
-    SbxClient, SbxCommand, build_attach_command, build_create_command, build_mcp_add_command,
-    build_network_policy_commands,
+    SbxClient, SbxCommand, build_attach_command, build_bash_command, build_create_command,
+    build_mcp_add_command, build_network_policy_commands,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -700,11 +701,207 @@ pub fn show_status(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectSandboxCandidate {
+    pub sandbox_name: String,
+    pub agent: Option<Agent>,
+}
+
+impl ProjectSandboxCandidate {
+    pub fn display_label(&self) -> String {
+        match &self.agent {
+            Some(agent) => format!("{} — {}", agent.display_label(), self.sandbox_name),
+            None => self.sandbox_name.clone(),
+        }
+    }
+}
+
+pub fn collect_project_sandbox_candidates(
+    project_dir: &Path,
+    global: &GlobalConfig,
+    project: Option<&ProjectConfig>,
+    tracked_states: &[SandboxState],
+) -> Result<Vec<ProjectSandboxCandidate>> {
+    let mut candidates = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    let mut push = |sandbox_name: String, agent: Option<Agent>| {
+        if seen.insert(sandbox_name.clone()) {
+            candidates.push(ProjectSandboxCandidate {
+                sandbox_name,
+                agent,
+            });
+        }
+    };
+
+    let active = EffectiveConfig::resolve(
+        project_dir.to_path_buf(),
+        global,
+        project,
+        &RunArgs::default(),
+    )?;
+    push(active.sandbox_name, Some(active.agent));
+
+    let configured_agents = effective_project_agents(global, project);
+    for agent in &configured_agents {
+        let eff = EffectiveConfig::resolve(
+            project_dir.to_path_buf(),
+            global,
+            project,
+            &RunArgs {
+                agent: Some(agent.clone()),
+                ..RunArgs::default()
+            },
+        )?;
+        push(eff.sandbox_name, Some(agent.clone()));
+        push(derive_sandbox_name(agent, project_dir), Some(agent.clone()));
+        if let Some(custom) = project.and_then(|p| p.sandbox_name.as_deref()) {
+            push(
+                derive_custom_sandbox_name(custom, agent),
+                Some(agent.clone()),
+            );
+        }
+    }
+
+    for agent in BUILTIN_AGENTS {
+        push(derive_sandbox_name(agent, project_dir), Some(agent.clone()));
+        if let Some(custom) = project.and_then(|p| p.sandbox_name.as_deref()) {
+            push(
+                derive_custom_sandbox_name(custom, agent),
+                Some(agent.clone()),
+            );
+        }
+    }
+
+    for state in tracked_states {
+        if state.project_path == project_dir {
+            let inferred_agent = match_derived_project_sandbox(&state.sandbox_name, project_dir);
+            push(state.sandbox_name.clone(), inferred_agent);
+        }
+    }
+
+    if let Some(custom) = project.and_then(|p| p.sandbox_name.as_deref()) {
+        push(custom.to_string(), None);
+    }
+
+    Ok(candidates)
+}
+
+pub fn resolve_existing_project_sandboxes(
+    project_dir: &Path,
+    candidates: &[ProjectSandboxCandidate],
+    existing_sbx_names: &BTreeSet<String>,
+) -> Vec<ProjectSandboxCandidate> {
+    let mut matched = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for candidate in candidates {
+        if existing_sbx_names.contains(&candidate.sandbox_name)
+            && seen.insert(candidate.sandbox_name.clone())
+        {
+            matched.push(candidate.clone());
+        }
+    }
+
+    for name in existing_sbx_names {
+        if !seen.contains(name)
+            && let Some(agent) = match_derived_project_sandbox(name, project_dir)
+        {
+            seen.insert(name.clone());
+            matched.push(ProjectSandboxCandidate {
+                sandbox_name: name.clone(),
+                agent: Some(agent),
+            });
+        }
+    }
+
+    matched
+}
+
+pub fn open_project_bash(paths: &AppPaths, args: &BashArgs) -> Result<()> {
+    let project_dir = canonicalize_project_dir(args.dir.as_deref())?;
+    let global = load_global(paths)?;
+    let project = load_project(paths, &project_dir)?;
+    let client = SbxClient::new();
+
+    let sandbox_name = if args.requested_agent().is_some() {
+        let effective = EffectiveConfig::resolve(
+            project_dir.clone(),
+            &global,
+            project.as_ref(),
+            &RunArgs {
+                target_agent: args.target_agent.clone(),
+                agent: args.agent.clone(),
+                ..RunArgs::default()
+            },
+        )?;
+        if !client.sandbox_exists(&effective.sandbox_name)? {
+            bail!(
+                "sandbox '{}' does not exist yet. Run `husk {}` first to create it.",
+                effective.sandbox_name,
+                effective.agent.as_str()
+            );
+        }
+        effective.sandbox_name
+    } else {
+        let tracked_states = list_project_sandbox_states(paths, &project_dir)?;
+        let existing = client.list_sandbox_names()?;
+        let candidates = collect_project_sandbox_candidates(
+            &project_dir,
+            &global,
+            project.as_ref(),
+            &tracked_states,
+        )?;
+        let matched = resolve_existing_project_sandboxes(&project_dir, &candidates, &existing);
+
+        match matched.as_slice() {
+            [] => bail!(
+                "no sandbox exists yet for {}. Run `husk` first to create one.",
+                project_dir.display()
+            ),
+            [only] => only.sandbox_name.clone(),
+            [first, ..] => {
+                if std::io::stdin().is_terminal() {
+                    let labels: Vec<String> = matched
+                        .iter()
+                        .map(ProjectSandboxCandidate::display_label)
+                        .collect();
+                    let chosen_label = Select::new(
+                        "Multiple sandboxes exist for this project. Choose one to open bash in:",
+                        labels,
+                    )
+                    .prompt()?;
+                    matched
+                        .iter()
+                        .find(|c| c.display_label() == chosen_label)
+                        .map(|c| c.sandbox_name.clone())
+                        .unwrap_or_else(|| first.sandbox_name.clone())
+                } else {
+                    first.sandbox_name.clone()
+                }
+            }
+        }
+    };
+
+    let allocate_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if allocate_tty && args.bash_args.is_empty() {
+        eprintln!("Opening bash in sandbox '{sandbox_name}'...");
+    }
+
+    let cmd = build_bash_command(
+        &sandbox_name,
+        &project_dir,
+        args.user.as_deref(),
+        allocate_tty,
+        &args.bash_args,
+    );
+    client.run_interactive(&cmd)
+}
+
 pub fn remove_current_sandbox(
     paths: &AppPaths,
     dir: Option<&Path>,
     agent_override: Option<Agent>,
-    remove_all: bool,
     remove_config: bool,
 ) -> Result<()> {
     let project_dir = canonicalize_project_dir(dir)?;
@@ -712,32 +909,41 @@ pub fn remove_current_sandbox(
     let project = load_project(paths, &project_dir)?;
     let client = SbxClient::new();
 
-    if remove_all {
-        let agents = effective_project_agents(&global, project.as_ref());
-
-        for agent in agents {
-            let effective = EffectiveConfig::resolve(
-                project_dir.clone(),
-                &global,
-                project.as_ref(),
-                &RunArgs {
-                    agent: Some(agent),
-                    ..RunArgs::default()
-                },
-            )?;
-            remove_single_sandbox(paths, &client, &effective.sandbox_name)?;
-        }
-    } else {
+    if let Some(agent) = agent_override {
         let effective = EffectiveConfig::resolve(
             project_dir.clone(),
             &global,
             project.as_ref(),
             &RunArgs {
-                agent: agent_override,
+                agent: Some(agent),
                 ..RunArgs::default()
             },
         )?;
         remove_single_sandbox(paths, &client, &effective.sandbox_name)?;
+    } else {
+        let tracked_states = list_project_sandbox_states(paths, &project_dir)?;
+        let existing = client.list_sandbox_names()?;
+        let candidates = collect_project_sandbox_candidates(
+            &project_dir,
+            &global,
+            project.as_ref(),
+            &tracked_states,
+        )?;
+        let to_remove = resolve_existing_project_sandboxes(&project_dir, &candidates, &existing);
+
+        if to_remove.is_empty() {
+            println!("No sandboxes exist for this project.");
+        } else {
+            for candidate in &to_remove {
+                client.remove_sandbox(&candidate.sandbox_name)?;
+                println!("Removed sandbox '{}'.", candidate.sandbox_name);
+                delete_sandbox_state(paths, &candidate.sandbox_name)?;
+            }
+        }
+
+        for state in &tracked_states {
+            delete_sandbox_state(paths, &state.sandbox_name)?;
+        }
     }
 
     if remove_config {

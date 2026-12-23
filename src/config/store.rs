@@ -224,6 +224,39 @@ pub fn delete_sandbox_state(paths: &AppPaths, sandbox_name: &str) -> Result<()> 
     Ok(())
 }
 
+pub fn list_project_sandbox_states(
+    paths: &AppPaths,
+    canonical_dir: &Path,
+) -> Result<Vec<SandboxState>> {
+    let dir = paths.state_dir();
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut matched = Vec::new();
+    for entry in fs::read_dir(&dir)
+        .with_context(|| format!("failed to read state directory {}", dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json")
+            || path.file_name().and_then(|n| n.to_str()) == Some("mcp-registry.json")
+        {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(state) = serde_json::from_str::<SandboxState>(&content) else {
+            continue;
+        };
+        if state.project_path == canonical_dir {
+            matched.push(state);
+        }
+    }
+    matched.sort_by(|a, b| a.sandbox_name.cmp(&b.sandbox_name));
+    Ok(matched)
+}
+
 pub fn load_mcp_registry(paths: &AppPaths) -> Result<ManagedMcpRegistry> {
     let file = paths.mcp_registry_file();
     if !file.is_file() {

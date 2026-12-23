@@ -874,6 +874,40 @@ pub fn derive_custom_sandbox_name(base: &str, agent: &Agent) -> String {
     }
 }
 
+/// Checks if `sandbox_name` matches the deterministic `husk-<agent>-<dir>-<hash>` pattern
+/// for `project_path`, returning the inferred agent when it does.
+pub fn match_derived_project_sandbox(sandbox_name: &str, project_path: &Path) -> Option<Agent> {
+    let rest = sandbox_name.strip_prefix("husk-")?;
+    let hash = sha256_hex(project_path.to_string_lossy().as_bytes());
+    let short_hash = &hash[..6];
+    let without_hash = rest.strip_suffix(&format!("-{short_hash}"))?;
+
+    let dir_name = project_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("workspace");
+    let sanitized_dir = sanitize_slug(dir_name);
+
+    for (idx, ch) in without_hash.char_indices() {
+        if ch != '-' || idx == 0 {
+            continue;
+        }
+        let dir_part = &without_hash[idx + 1..];
+        if dir_part.is_empty() {
+            continue;
+        }
+        if dir_part == "ws" || sanitized_dir.starts_with(dir_part) {
+            let candidate_slug = &without_hash[..idx];
+            if let Ok(agent) = Agent::from_str(candidate_slug)
+                && derive_sandbox_name(&agent, project_path) == sandbox_name
+            {
+                return Some(agent);
+            }
+        }
+    }
+    None
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(digest.len() * 2);

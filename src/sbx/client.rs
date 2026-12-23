@@ -131,6 +131,17 @@ impl SbxClient {
         Ok(())
     }
 
+    pub fn list_sandbox_names(&self) -> Result<BTreeSet<String>> {
+        let output = self.run_capture(&SbxCommand::new(["ls", "--quiet"]))?;
+        let names = output
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        Ok(names)
+    }
+
     pub fn read_global_policy_text(&self) -> Option<String> {
         let output = Command::new(&self.binary)
             .args(["policy", "ls"])
@@ -251,6 +262,29 @@ pub fn build_mcp_remove_command(sbx_name: &str) -> SbxCommand {
 
 pub fn build_remove_command(sandbox_name: &str) -> SbxCommand {
     SbxCommand::new(["rm", "--force", sandbox_name])
+}
+
+pub fn build_bash_command(
+    sandbox_name: &str,
+    project_path: &Path,
+    user: Option<&str>,
+    allocate_tty: bool,
+    bash_args: &[String],
+) -> SbxCommand {
+    let mut args = vec!["exec".to_string(), "-i".to_string()];
+    if allocate_tty {
+        args.push("-t".to_string());
+    }
+    args.push("-w".to_string());
+    args.push(project_path.to_string_lossy().to_string());
+    if let Some(u) = user {
+        args.push("-u".to_string());
+        args.push(u.to_string());
+    }
+    args.push(sandbox_name.to_string());
+    args.push("bash".to_string());
+    args.extend(bash_args.iter().cloned());
+    SbxCommand { args }
 }
 
 pub fn build_create_command(
