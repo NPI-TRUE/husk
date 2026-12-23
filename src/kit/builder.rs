@@ -11,19 +11,38 @@ use crate::config::schema::{EffectiveConfig, FileMapping};
 use crate::config::store::AppPaths;
 use crate::inspect::binary::{InspectedBinary, expand_tilde, inspect_binary, resolve_command_path};
 use crate::inspect::git::GitIdentity;
+use crate::inspect::host_sync::{
+    AgentSkillsLayout, HostPlugin, HostSkill, agent_skills_layout, discover_host_plugins,
+    discover_host_skills,
+};
 use crate::kit::spec::{
     CapabilityConfig, CredentialConfig, KIT_V3_DOCKERFILE, KitCapability, KitSpecV3,
     LifecycleCommand, LifecycleConfig, NetworkPhaseRules, NetworkPolicyConfig,
-    OAuthCredentialConfig, OAuthCredentialFile, OAuthSentinels, OAuthTokenEndpoint,
+    OAuthCredentialConfig, OAuthCredentialFile, OAuthSentinels, OAuthTokenEndpoint, StartupCommand,
 };
 
 pub const ANTIGRAVITY_MOUNT_TARGET: &str = "/opt/husk-agent/bin";
 pub const ANTIGRAVITY_CONTAINER_BIN: &str = "/opt/husk-agent/bin/agy";
+const MAX_COPY_DEPTH: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct StagedAntigravity {
     pub host_dir: PathBuf,
     pub host_binary: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedReadOnlyMount {
+    pub host_dir: PathBuf,
+    pub container_target: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StagedHostSkills {
+    pub mounts: Vec<StagedReadOnlyMount>,
+    pub skill_names: Vec<String>,
+    pub plugin_names: Vec<String>,
+    pub disable_sbx_skills_store: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +131,83 @@ pub fn stage_antigravity_binary(
     })
 }
 
+/// Stages host skills (and Antigravity plugins) into a stable per-agent cache directory
+/// without replacing the root directory inode so running sandboxes observe live updates.
+pub fn stage_host_skills(
+    paths: &AppPaths,
+    effective: &EffectiveConfig,
+    antigravity_host_mode: bool,
+    dry_run: bool,
+) -> Result<Option<StagedHostSkills>> {
+    if !effective.sync.skills {
+        return Ok(None);
+    }
+
+    let layout = agent_skills_layout(&effective.agent, antigravity_host_mode);
+    let skills = discover_host_skills(&effective.agent);
+    let plugins = discover_host_plugins(&effective.agent);
+    let agent_sync_dir = paths.host_sync_agent_dir(&effective.agent);
+
+    let staged =
+        stage_host_skills_from_items(&agent_sync_dir, &layout, &skills, &plugins, dry_run)?;
+    Ok(Some(staged))
+}
+
+pub fn stage_host_skills_from_items(
+    agent_sync_dir: &Path,
+    layout: &AgentSkillsLayout,
+    skills: &[HostSkill],
+    plugins: &[HostPlugin],
+    dry_run: bool,
+) -> Result<StagedHostSkills> {
+    let skills_stage_dir = agent_sync_dir.join("skills");
+    let mut mounts = vec![StagedReadOnlyMount {
+        host_dir: skills_stage_dir.clone(),
+        container_target: layout.sandbox_skills_dir.to_string(),
+    }];
+
+    if !dry_run {
+        let wanted_skill_names: BTreeSet<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+        sync_directory_children_prune(&skills_stage_dir, &wanted_skill_names)?;
+        for skill in skills {
+            let dst = skills_stage_dir.join(&skill.name);
+            let host_prefix = skill.source_root.join(&skill.name);
+            let container_prefix = format!("{}/{}", layout.sandbox_skills_dir, skill.name);
+            let rewrite = Some((host_prefix.to_string_lossy().to_string(), container_prefix));
+            sync_tree_deref(&skill.host_dir, &dst, rewrite.as_ref(), false, 0)?;
+        }
+    }
+
+    let mut plugin_names = Vec::new();
+    if let Some(plugins_target) = layout.sandbox_plugins_dir {
+        let plugins_stage_dir = agent_sync_dir.join("plugins");
+        if !dry_run {
+            let wanted_plugin_names: BTreeSet<&str> =
+                plugins.iter().map(|p| p.name.as_str()).collect();
+            sync_directory_children_prune(&plugins_stage_dir, &wanted_plugin_names)?;
+            for plugin in plugins {
+                let dst = plugins_stage_dir.join(&plugin.name);
+                let host_prefix = plugin.host_dir.to_string_lossy().to_string();
+                let container_prefix = format!("{plugins_target}/{}", plugin.name);
+                let rewrite = Some((host_prefix, container_prefix));
+                sync_tree_deref(&plugin.host_dir, &dst, rewrite.as_ref(), true, 0)?;
+            }
+        }
+        mounts.push(StagedReadOnlyMount {
+            host_dir: plugins_stage_dir,
+            container_target: plugins_target.to_string(),
+        });
+        plugin_names = plugins.iter().map(|p| p.name.clone()).collect();
+    }
+
+    Ok(StagedHostSkills {
+        mounts,
+        skill_names: skills.iter().map(|s| s.name.clone()).collect(),
+        plugin_names,
+        disable_sbx_skills_store: layout.uses_sbx_shared_skills_store,
+    })
+}
+
 pub fn build_kit(
     paths: &AppPaths,
     effective: &EffectiveConfig,
@@ -160,29 +256,35 @@ pub fn build_kit(
     }
 
     let mut install_steps: Vec<LifecycleCommand> = Vec::new();
+    let mut startup_steps: Vec<StartupCommand> = Vec::new();
 
     if antigravity_host_mode {
         install_steps.push(LifecycleCommand {
             description: Some("Expose staged Antigravity CLI binary as agy".to_string()),
             user: Some("0".to_string()),
             command: format!(
-                "ln -sf {ANTIGRAVITY_CONTAINER_BIN} /usr/local/bin/agy && mkdir -p /home/agent/.gemini/antigravity-cli"
+                "ln -sf {ANTIGRAVITY_CONTAINER_BIN} /usr/local/bin/agy && mkdir -p /home/agent/.gemini/antigravity-cli /home/agent/.gemini/config"
             ),
         });
+        if effective.sync.mcp {
+            startup_steps.push(build_antigravity_mcp_gateway_startup());
+        }
     }
 
-    let mut home_agent_entries: BTreeSet<String> = staged_files
-        .iter()
-        .filter_map(|sf| home_agent_top_entry(&sf.rootfs_rel_dst))
-        .collect();
+    let mut home_agent_paths: BTreeSet<String> = BTreeSet::new();
+    for sf in &staged_files {
+        collect_home_agent_paths(&sf.rootfs_rel_dst, &mut home_agent_paths);
+    }
     if antigravity_host_mode {
-        home_agent_entries.insert(".gemini".to_string());
+        home_agent_paths.insert("/home/agent/.gemini".to_string());
+        home_agent_paths.insert("/home/agent/.gemini/antigravity-cli".to_string());
+        home_agent_paths.insert("/home/agent/.gemini/config".to_string());
     }
 
-    if !home_agent_entries.is_empty() {
-        let targets: Vec<String> = home_agent_entries
+    if !home_agent_paths.is_empty() {
+        let targets: Vec<String> = home_agent_paths
             .iter()
-            .map(|entry| shell_single_quote(&format!("/home/agent/{entry}")))
+            .map(|entry| shell_single_quote(entry))
             .collect();
         install_steps.push(LifecycleCommand {
             description: Some(
@@ -190,9 +292,20 @@ pub fn build_kit(
             ),
             user: Some("0".to_string()),
             command: format!(
-                "if id agent >/dev/null 2>&1; then owner=\"$(id -u agent):$(id -g agent)\"; chown \"$owner\" /home/agent && chown -R \"$owner\" {}; fi",
+                "if id agent >/dev/null 2>&1; then owner=\"$(id -u agent):$(id -g agent)\"; chown \"$owner\" /home/agent {}; fi",
                 targets.join(" ")
             ),
+        });
+    }
+
+    if antigravity_host_mode && effective.sync.mcp {
+        install_steps.push(LifecycleCommand {
+            description: Some(
+                "Register sbx MCP gateway in Antigravity mcp_config.json (install-time)"
+                    .to_string(),
+            ),
+            user: Some("1000".to_string()),
+            command: antigravity_mcp_gateway_script(),
         });
     }
 
@@ -244,6 +357,7 @@ pub fn build_kit(
 
     if staged_files.is_empty()
         && install_steps.is_empty()
+        && startup_steps.is_empty()
         && network_allow.is_empty()
         && !include_antigravity_cred_proxy
     {
@@ -269,13 +383,14 @@ pub fn build_kit(
         capabilities.push(build_antigravity_oauth_capability());
     }
 
-    if !install_steps.is_empty() {
+    if !install_steps.is_empty() || !startup_steps.is_empty() {
         capabilities.push(KitCapability {
             cap_type: "com.docker.sandbox/lifecycle@1".to_string(),
             optional: None,
             description: None,
             config: CapabilityConfig::Lifecycle(LifecycleConfig {
                 install: install_steps,
+                startup: startup_steps,
             }),
         });
     }
@@ -451,14 +566,193 @@ fn build_antigravity_oauth_capability() -> KitCapability {
     }
 }
 
-fn home_agent_top_entry(rootfs_rel_dst: &str) -> Option<String> {
-    let rest = rootfs_rel_dst.strip_prefix("home/agent/")?;
-    let top = rest.split('/').next()?;
-    if top.is_empty() {
-        None
-    } else {
-        Some(top.to_string())
+fn collect_home_agent_paths(rootfs_rel_dst: &str, out: &mut BTreeSet<String>) {
+    let Some(rest) = rootfs_rel_dst.strip_prefix("home/agent/") else {
+        return;
+    };
+    let mut acc = String::from("/home/agent");
+    for segment in rest.split('/').filter(|s| !s.is_empty()) {
+        acc.push('/');
+        acc.push_str(segment);
+        out.insert(acc.clone());
     }
+}
+
+fn antigravity_mcp_gateway_script() -> String {
+    format!(
+        "if [ -n \"${{MCP_GATEWAY_URL:-}}\" ] && [ -x {ANTIGRAVITY_CONTAINER_BIN} ]; then \
+            HOME=/home/agent mkdir -p /home/agent/.gemini/config; \
+            if [ -n \"${{MCP_SENTINEL_TOKEN_NAME:-}}\" ]; then \
+                HOME=/home/agent {ANTIGRAVITY_CONTAINER_BIN} mcp add --type http --header \"Authorization: Bearer ${{MCP_SENTINEL_TOKEN_NAME}}\" sbx-mcp-gateway \"${{MCP_GATEWAY_URL}}\" >/dev/null 2>&1 || true; \
+            else \
+                HOME=/home/agent {ANTIGRAVITY_CONTAINER_BIN} mcp add --type http sbx-mcp-gateway \"${{MCP_GATEWAY_URL}}\" >/dev/null 2>&1 || true; \
+            fi; \
+        fi"
+    )
+}
+
+fn build_antigravity_mcp_gateway_startup() -> StartupCommand {
+    StartupCommand {
+        description: Some("Register sbx MCP gateway in Antigravity mcp_config.json".to_string()),
+        user: Some("1000".to_string()),
+        background: None,
+        command: vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            antigravity_mcp_gateway_script(),
+        ],
+    }
+}
+
+fn sync_directory_children_prune(dir: &Path, keep: &BTreeSet<&str>) -> Result<()> {
+    fs::create_dir_all(dir)
+        .with_context(|| format!("failed to create sync directory {}", dir.display()))?;
+    for entry in fs::read_dir(dir)
+        .with_context(|| format!("failed to read sync directory {}", dir.display()))?
+    {
+        let entry = entry?;
+        let name = entry.file_name();
+        let keep_entry = name.to_str().is_some_and(|n| keep.contains(n));
+        if !keep_entry {
+            remove_path_any(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn sync_tree_deref(
+    src: &Path,
+    dst: &Path,
+    md_path_rewrite: Option<&(String, String)>,
+    skip_root_mcp_config: bool,
+    depth: usize,
+) -> Result<()> {
+    if depth > MAX_COPY_DEPTH {
+        return Ok(());
+    }
+    if dst.exists() && !dst.is_dir() {
+        fs::remove_file(dst)?;
+    }
+    fs::create_dir_all(dst)
+        .with_context(|| format!("failed to create staged directory {}", dst.display()))?;
+
+    let mut present_names = BTreeSet::new();
+    let Ok(entries) = fs::read_dir(src) else {
+        return Ok(());
+    };
+
+    for entry in entries {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if name_str == ".git"
+            || (skip_root_mcp_config && depth == 0 && name_str == "mcp_config.json")
+        {
+            continue;
+        }
+        let src_path = entry.path();
+        let Ok(meta) = fs::metadata(&src_path) else {
+            // Skip broken symlinks cleanly.
+            continue;
+        };
+        present_names.insert(name_str.to_string());
+        let dst_path = dst.join(&file_name);
+
+        if meta.is_dir() {
+            sync_tree_deref(&src_path, &dst_path, md_path_rewrite, false, depth + 1)?;
+        } else if meta.is_file() {
+            copy_staged_file(&src_path, &dst_path, &meta, md_path_rewrite)?;
+        }
+    }
+
+    for entry in fs::read_dir(dst)? {
+        let entry = entry?;
+        let keep_child = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| present_names.contains(n));
+        if !keep_child {
+            remove_path_any(&entry.path())?;
+        }
+    }
+
+    Ok(())
+}
+
+fn copy_staged_file(
+    src: &Path,
+    dst: &Path,
+    src_meta: &fs::Metadata,
+    md_path_rewrite: Option<&(String, String)>,
+) -> Result<()> {
+    if dst.is_dir() {
+        fs::remove_dir_all(dst)?;
+    }
+
+    let is_markdown = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+
+    if is_markdown
+        && let Some((host_prefix, container_prefix)) = md_path_rewrite
+        && let Ok(text) = fs::read_to_string(src)
+    {
+        let rewritten = text.replace(host_prefix, container_prefix);
+        let unchanged = fs::read_to_string(dst)
+            .map(|existing| existing == rewritten)
+            .unwrap_or(false);
+        if !unchanged {
+            fs::write(dst, rewritten)
+                .with_context(|| format!("failed to write staged file {}", dst.display()))?;
+        }
+        apply_staged_permissions(dst, src_meta)?;
+        return Ok(());
+    }
+
+    let needs_copy = match fs::metadata(dst) {
+        Ok(dst_meta) => {
+            dst_meta.len() != src_meta.len() || dst_meta.modified().ok() < src_meta.modified().ok()
+        }
+        Err(_) => true,
+    };
+    if needs_copy {
+        fs::copy(src, dst)
+            .with_context(|| format!("failed to copy {} to {}", src.display(), dst.display()))?;
+    }
+    apply_staged_permissions(dst, src_meta)?;
+    Ok(())
+}
+
+fn apply_staged_permissions(dst: &Path, src_meta: &fs::Metadata) -> Result<()> {
+    let target_mode = if src_meta.permissions().mode() & 0o111 != 0 {
+        0o755
+    } else {
+        0o644
+    };
+    let current_mode = fs::metadata(dst)?.permissions().mode() & 0o777;
+    if current_mode != target_mode {
+        let mut perms = fs::metadata(dst)?.permissions();
+        perms.set_mode(target_mode);
+        fs::set_permissions(dst, perms)?;
+    }
+    Ok(())
+}
+
+fn remove_path_any(path: &Path) -> Result<()> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if meta.is_dir() {
+        fs::remove_dir_all(path)
+            .with_context(|| format!("failed to remove stale directory {}", path.display()))?;
+    } else {
+        fs::remove_file(path)
+            .with_context(|| format!("failed to remove stale file {}", path.display()))?;
+    }
+    Ok(())
 }
 
 fn is_executable(path: &Path) -> bool {

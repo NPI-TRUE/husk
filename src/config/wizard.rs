@@ -7,8 +7,9 @@ use inquire::{Confirm, MultiSelect, Select, Text};
 use crate::config::network::{ANTIGRAVITY_PRESET_NAME, default_presets, normalize_host_pattern};
 use crate::config::schema::{
     Agent, AntigravityConfig, BUILTIN_AGENTS, FileMapping, GitConfig, GitMode, GlobalConfig,
-    KitConfig, NetworkConfig, NetworkMode, ProjectConfig, ProjectKitOverride,
-    ProjectNetworkOverride, ProjectSandboxOverride, SandboxConfig, effective_project_agents,
+    HostSyncConfig, KitConfig, NetworkConfig, NetworkMode, ProjectConfig, ProjectKitOverride,
+    ProjectNetworkOverride, ProjectSandboxOverride, ProjectSyncOverride, SandboxConfig,
+    effective_project_agents,
 };
 use crate::inspect::binary::inspect_binary;
 use crate::inspect::git::detect_host_git_identity;
@@ -36,6 +37,7 @@ pub fn run_global_wizard(initial: &GlobalConfig, cwd: &Path) -> Result<GlobalCon
     };
 
     let git = prompt_git(&initial.git, cwd)?;
+    let sync = prompt_sync(&initial.sync)?;
     let network = prompt_network(&initial.network, has_antigravity)?;
     let binaries = prompt_binaries(
         "Default host binaries to inject into kits (comma-separated, optional):",
@@ -75,6 +77,7 @@ pub fn run_global_wizard(initial: &GlobalConfig, cwd: &Path) -> Result<GlobalCon
             install_commands,
         },
         sandbox,
+        sync,
         antigravity,
     })
 }
@@ -106,6 +109,14 @@ pub fn run_project_wizard(
         .and_then(|p| p.git.clone())
         .unwrap_or_else(|| global.git.clone());
     let git = prompt_git(&base_git, cwd)?;
+
+    let base_sync = HostSyncConfig {
+        skills: existing
+            .and_then(|p| p.sync.skills)
+            .unwrap_or(global.sync.skills),
+        mcp: existing.and_then(|p| p.sync.mcp).unwrap_or(global.sync.mcp),
+    };
+    let chosen_sync = prompt_sync(&base_sync)?;
 
     let mut base_net = global.network.clone();
     if let Some(p) = existing {
@@ -233,6 +244,10 @@ pub fn run_project_wizard(
         install_commands,
     };
     project.sandbox = sandbox_override;
+    project.sync = ProjectSyncOverride {
+        skills: Some(chosen_sync.skills),
+        mcp: Some(chosen_sync.mcp),
+    };
     project.antigravity = antigravity;
     Ok(project)
 }
@@ -341,6 +356,16 @@ fn prompt_antigravity(current: &AntigravityConfig) -> Result<AntigravityConfig> 
         copy_settings,
         credential_proxy,
     })
+}
+
+fn prompt_sync(current: &HostSyncConfig) -> Result<HostSyncConfig> {
+    let skills = Confirm::new("Sync host agent skills into sandbox (read-only)?")
+        .with_default(current.skills)
+        .prompt()?;
+    let mcp = Confirm::new("Sync host agent MCP servers into sandbox (via sbx host MCP gateway)?")
+        .with_default(current.mcp)
+        .prompt()?;
+    Ok(HostSyncConfig { skills, mcp })
 }
 
 fn prompt_git(current: &GitConfig, cwd: &Path) -> Result<GitConfig> {

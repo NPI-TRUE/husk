@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 use directories::ProjectDirs;
 
-use crate::config::schema::{GlobalConfig, ProjectConfig, SandboxState, sha256_hex};
+use crate::config::schema::{
+    Agent, GlobalConfig, ManagedMcpRegistry, ProjectConfig, SandboxState, sha256_hex,
+};
 
 #[derive(Debug, Clone)]
 pub struct AppPaths {
@@ -64,12 +66,20 @@ impl AppPaths {
             .join("bin")
     }
 
+    pub fn host_sync_agent_dir(&self, agent: &Agent) -> PathBuf {
+        self.cache_dir.join("sync").join(agent.as_str())
+    }
+
     pub fn state_dir(&self) -> PathBuf {
         self.cache_dir.join("state")
     }
 
     pub fn sandbox_state_file(&self, sandbox_name: &str) -> PathBuf {
         self.state_dir().join(format!("{sandbox_name}.json"))
+    }
+
+    pub fn mcp_registry_file(&self) -> PathBuf {
+        self.state_dir().join("mcp-registry.json")
     }
 }
 
@@ -211,5 +221,28 @@ pub fn delete_sandbox_state(paths: &AppPaths, sandbox_name: &str) -> Result<()> 
         fs::remove_file(&file)
             .with_context(|| format!("failed to remove sandbox state at {}", file.display()))?;
     }
+    Ok(())
+}
+
+pub fn load_mcp_registry(paths: &AppPaths) -> Result<ManagedMcpRegistry> {
+    let file = paths.mcp_registry_file();
+    if !file.is_file() {
+        return Ok(ManagedMcpRegistry::default());
+    }
+    let content = fs::read_to_string(&file)
+        .with_context(|| format!("failed to read MCP registry at {}", file.display()))?;
+    serde_json::from_str(&content)
+        .with_context(|| format!("failed to parse MCP registry at {}", file.display()))
+}
+
+pub fn save_mcp_registry(paths: &AppPaths, registry: &ManagedMcpRegistry) -> Result<()> {
+    let file = paths.mcp_registry_file();
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create state directory {}", parent.display()))?;
+    }
+    let serialized = serde_json::to_string_pretty(registry)?;
+    fs::write(&file, serialized)
+        .with_context(|| format!("failed to write MCP registry at {}", file.display()))?;
     Ok(())
 }

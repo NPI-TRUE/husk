@@ -1,5 +1,6 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -9,8 +10,9 @@ use clap::{CommandFactory, Parser};
 use husk::cli::{Cli, Command, RunArgs};
 use husk::config::network::{normalize_host_pattern, resolve_network};
 use husk::config::schema::{
-    Agent, AntigravityConfig, EffectiveConfig, GitConfig, GitMode, GlobalConfig, NetworkMode,
-    ProjectConfig, SandboxState, derive_sandbox_name, effective_project_agents,
+    Agent, AntigravityConfig, EffectiveConfig, GitConfig, GitMode, GlobalConfig, ManagedMcpRecord,
+    ManagedMcpRegistry, NetworkMode, ProjectConfig, SandboxState, derive_sandbox_name,
+    effective_project_agents,
 };
 use husk::config::store::{
     AppPaths, list_projects, load_global, load_project, prune_missing_projects, save_global,
@@ -18,13 +20,21 @@ use husk::config::store::{
 };
 use husk::inspect::binary::{BinaryKind, inspect_binary, inspect_resolved_path};
 use husk::inspect::git::GitIdentity;
+use husk::inspect::host_sync::{
+    HostMcpServer, HostMcpTransport, agent_skills_layout, discover_host_mcps_from_home,
+    discover_host_plugins_from_home, discover_host_skills_from_home, is_private_or_local_url,
+};
 use husk::kit::builder::{
     ANTIGRAVITY_CONTAINER_BIN, build_kit, parse_file_mapping, shell_single_quote,
+    stage_host_skills_from_items,
 };
 use husk::sbx::client::{
-    build_attach_command, build_create_command, build_network_policy_commands, build_remove_command,
+    build_attach_command, build_create_command, build_mcp_add_command,
+    build_network_policy_commands, build_remove_command,
 };
-use husk::sbx::runner::{DriftStatus, evaluate_drift, persist_last_used_agent};
+use husk::sbx::runner::{
+    DriftStatus, McpSyncAction, evaluate_drift, persist_last_used_agent, plan_mcp_sync,
+};
 
 #[test]
 fn normalizes_urls_wildcards_and_cidrs() -> Result<()> {
@@ -270,8 +280,9 @@ fn builds_v3_kit_with_rootfs_overlay_and_without_dockerfile_when_config_only() -
     assert!(kit.kit_yaml.contains("user: '0'") || kit.kit_yaml.contains("user: \"0\""));
     assert!(
         kit.kit_yaml
-            .contains("chown -R \"$owner\" '/home/agent/.ripgreprc'")
+            .contains("chown \"$owner\" /home/agent '/home/agent/.ripgreprc'")
     );
+    assert!(!kit.kit_yaml.contains("chown -R"));
     assert!(kit.kit_yaml.contains(&shell_single_quote("Jane O'Doe")));
 
     let mut cfg_only_global = GlobalConfig::default();
@@ -324,7 +335,7 @@ fn renders_sbx_commands_for_antigravity_and_offline_mode() -> Result<()> {
         host_binary: PathBuf::from("/home/u/.local/bin/agy"),
     };
 
-    let create = build_create_command(&eff, &git_id, None, Some(&staged));
+    let create = build_create_command(&eff, &git_id, None, Some(&staged), None, None);
     let create_str = create.format_shell();
     assert!(create_str.contains("sbx create --name"));
     assert!(create_str.contains(
@@ -441,25 +452,32 @@ fn detects_structural_and_network_drift() {
         structural_hash: "aaa".to_string(),
         network_hash: "bbb".to_string(),
         kit_dir: Some(kit_a.clone()),
+        mcp_servers: vec!["pviz".to_string()],
     };
+    let mcps_same = vec!["pviz".to_string()];
+    let mcps_changed = vec!["pviz".to_string(), "calendario".to_string()];
     assert_eq!(
-        evaluate_drift(Some(&saved), "aaa", "bbb", Some(&kit_a)),
+        evaluate_drift(Some(&saved), "aaa", "bbb", Some(&kit_a), &mcps_same),
         DriftStatus::InSync
     );
     assert_eq!(
-        evaluate_drift(Some(&saved), "aaa", "ccc", Some(&kit_a)),
+        evaluate_drift(Some(&saved), "aaa", "ccc", Some(&kit_a), &mcps_same),
         DriftStatus::NetworkOnly
     );
     assert_eq!(
-        evaluate_drift(Some(&saved), "xxx", "bbb", Some(&kit_a)),
+        evaluate_drift(Some(&saved), "xxx", "bbb", Some(&kit_a), &mcps_same),
         DriftStatus::Structural
     );
     assert_eq!(
-        evaluate_drift(Some(&saved), "aaa", "bbb", Some(&kit_b)),
+        evaluate_drift(Some(&saved), "aaa", "bbb", Some(&kit_b), &mcps_same),
         DriftStatus::Structural
     );
     assert_eq!(
-        evaluate_drift(None, "aaa", "bbb", Some(&kit_a)),
+        evaluate_drift(Some(&saved), "aaa", "bbb", Some(&kit_a), &mcps_changed),
+        DriftStatus::Structural
+    );
+    assert_eq!(
+        evaluate_drift(None, "aaa", "bbb", Some(&kit_a), &mcps_same),
         DriftStatus::UnknownState
     );
 }
@@ -714,5 +732,329 @@ fn supports_global_multi_agent_defaults_and_inheritance() -> Result<()> {
     fallback_global.default_agents.clear();
     assert_eq!(fallback_global.configured_agents(), vec![Agent::Shell]);
     assert_eq!(fallback_global.effective_default_agent(), Agent::Shell);
+    Ok(())
+}
+
+#[test]
+fn discovers_and_stages_host_skills_and_plugins_preserving_mount_inode() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let sync_root = tmp.path().join("sync-agy");
+
+    let agy_skills = home.join(".gemini/config/skills");
+    let shared_skills = home.join(".agents/skills");
+    let external_skill = tmp.path().join("external-hf");
+
+    fs::create_dir_all(agy_skills.join("guardrails/scripts"))?;
+    fs::write(
+        agy_skills.join("guardrails/SKILL.md"),
+        format!(
+            "---\nname: guardrails\n---\nRun python3 {}/guardrails/scripts/audit.py\n",
+            agy_skills.display()
+        ),
+    )?;
+    let script_path = agy_skills.join("guardrails/scripts/audit.py");
+    fs::write(&script_path, "#!/usr/bin/env python3\nprint('ok')\n")?;
+    let mut perms = fs::metadata(&script_path)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script_path, perms)?;
+
+    fs::create_dir_all(shared_skills.join("guardrails"))?;
+    fs::write(
+        shared_skills.join("guardrails/SKILL.md"),
+        "lower priority duplicate",
+    )?;
+    fs::create_dir_all(&external_skill)?;
+    fs::write(external_skill.join("SKILL.md"), "---\nname: hf-cli\n---\n")?;
+    symlink(&external_skill, shared_skills.join("hf-cli"))?;
+    symlink(
+        tmp.path().join("does-not-exist"),
+        shared_skills.join("broken-link"),
+    )?;
+
+    let plugins_dir = home.join(".gemini/config/plugins");
+    fs::create_dir_all(plugins_dir.join("android/skills"))?;
+    fs::write(
+        plugins_dir.join("android/plugin.json"),
+        r#"{"name":"android"}"#,
+    )?;
+    fs::write(
+        plugins_dir.join("android/skills/SKILL.md"),
+        "---\nname: android\n---\n",
+    )?;
+    fs::write(
+        plugins_dir.join("android/mcp_config.json"),
+        r#"{"mcpServers":{"adb":{"command":"adb-mcp"}}}"#,
+    )?;
+    fs::create_dir_all(plugins_dir.join("disabled-plug"))?;
+    fs::write(
+        plugins_dir.join("disabled-plug/plugin.json"),
+        r#"{"name":"disabled-plug","disabled":true}"#,
+    )?;
+
+    let skills = discover_host_skills_from_home(&Agent::Antigravity, &home);
+    assert_eq!(
+        skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+        vec!["guardrails", "hf-cli"]
+    );
+    let plugins = discover_host_plugins_from_home(&Agent::Antigravity, &home);
+    assert_eq!(
+        plugins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        vec!["android"]
+    );
+
+    let layout = agent_skills_layout(&Agent::Antigravity, true);
+    let staged = stage_host_skills_from_items(&sync_root, &layout, &skills, &plugins, false)?;
+    assert_eq!(staged.mounts.len(), 2);
+    assert_eq!(
+        staged.mounts[0].container_target,
+        "/home/agent/.gemini/config/skills"
+    );
+    assert_eq!(
+        staged.mounts[1].container_target,
+        "/home/agent/.gemini/config/plugins"
+    );
+    assert!(!staged.disable_sbx_skills_store);
+
+    let staged_skills_dir = sync_root.join("skills");
+    let inode_before = fs::metadata(&staged_skills_dir)?.ino();
+    let rewritten_md = fs::read_to_string(staged_skills_dir.join("guardrails/SKILL.md"))?;
+    assert!(rewritten_md.contains("/home/agent/.gemini/config/skills/guardrails/scripts/audit.py"));
+    assert_ne!(
+        fs::metadata(staged_skills_dir.join("guardrails/scripts/audit.py"))?
+            .permissions()
+            .mode()
+            & 0o111,
+        0
+    );
+    assert!(staged_skills_dir.join("hf-cli/SKILL.md").is_file());
+    assert!(sync_root.join("plugins/android/plugin.json").is_file());
+    assert!(!sync_root.join("plugins/android/mcp_config.json").exists());
+
+    let reduced = &skills[..1];
+    stage_host_skills_from_items(&sync_root, &layout, reduced, &plugins, false)?;
+    let inode_after = fs::metadata(&staged_skills_dir)?.ino();
+    assert_eq!(inode_before, inode_after);
+    assert!(!staged_skills_dir.join("hf-cli").exists());
+    Ok(())
+}
+
+#[test]
+fn discovers_host_mcps_for_antigravity_claude_codex_and_opencode() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let project = tmp.path().join("my-repo");
+    fs::create_dir_all(&project)?;
+
+    fs::create_dir_all(home.join(".gemini/config/plugins/plug1"))?;
+    fs::write(
+        home.join(".gemini/config/mcp_config.json"),
+        r#"{
+            "mcpServers": {
+                "calendario": { "serverUrl": "https://192.168.1.111/mcp" },
+                "pviz": { "command": "pviz", "args": ["mcp"] },
+                "ignored": { "command": "foo", "disabled": true }
+            }
+        }"#,
+    )?;
+    fs::write(
+        home.join(".gemini/config/plugins/plug1/plugin.json"),
+        r#"{"name":"plug1"}"#,
+    )?;
+    fs::write(
+        home.join(".gemini/config/plugins/plug1/mcp_config.json"),
+        r#"{"mcpServers":{"plug-srv":{"url":"https://mcp.example.com/mcp"}}}"#,
+    )?;
+
+    let agy_mcps = discover_host_mcps_from_home(&Agent::Antigravity, &home, &project);
+    let agy_names: Vec<&str> = agy_mcps.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(agy_names, vec!["calendario", "plug-srv", "pviz"]);
+    assert!(agy_mcps[0].is_private_network_url());
+    assert!(!agy_mcps[1].is_private_network_url());
+
+    fs::write(
+        home.join(".claude.json"),
+        format!(
+            r#"{{
+                "mcpServers": {{
+                    "pviz": {{ "type": "stdio", "command": "pviz", "args": ["mcp"] }}
+                }},
+                "projects": {{
+                    "{}": {{
+                        "mcpServers": {{
+                            "proj-http": {{ "type": "http", "url": "https://api.example.com/mcp" }}
+                        }}
+                    }}
+                }}
+            }}"#,
+            project.display()
+        ),
+    )?;
+    let claude_mcps = discover_host_mcps_from_home(&Agent::Claude, &home, &project);
+    assert_eq!(
+        claude_mcps
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["proj-http", "pviz"]
+    );
+
+    fs::create_dir_all(home.join(".codex"))?;
+    fs::write(
+        home.join(".codex/config.toml"),
+        "[mcp_servers.docs]\nurl = \"https://docs.example.com/mcp\"\n\n[mcp_servers.off]\ncommand = \"x\"\nenabled = false\n",
+    )?;
+    let codex_mcps = discover_host_mcps_from_home(&Agent::Codex, &home, &project);
+    assert_eq!(
+        codex_mcps
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["docs"]
+    );
+
+    fs::create_dir_all(home.join(".config/opencode"))?;
+    fs::write(
+        home.join(".config/opencode/opencode.json"),
+        r#"{"mcp":{"local-tool":{"type":"local","command":["npx","-y","demo"]}}}"#,
+    )?;
+    let opencode_mcps = discover_host_mcps_from_home(&Agent::Opencode, &home, &project);
+    assert_eq!(opencode_mcps.len(), 1);
+    assert_eq!(opencode_mcps[0].name, "local-tool");
+
+    assert!(is_private_or_local_url("https://192.168.1.111/mcp"));
+    assert!(is_private_or_local_url("http://127.0.0.1:8080/mcp"));
+    assert!(is_private_or_local_url("http://localhost:3000/mcp"));
+    assert!(is_private_or_local_url("https://calendar.local/mcp"));
+    assert!(!is_private_or_local_url("https://mcp.notion.com/mcp"));
+    Ok(())
+}
+
+#[test]
+fn plans_and_renders_sbx_mcp_commands_and_antigravity_startup_hook() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let paths = AppPaths::from_roots(tmp.path().join("cfg"), tmp.path().join("cache"));
+
+    let mut env = BTreeMap::new();
+    env.insert("API_MODE".to_string(), "ro".to_string());
+    let stdio_srv = HostMcpServer {
+        name: "MyTool".to_string(),
+        transport: HostMcpTransport::Stdio {
+            command: "/usr/local/bin/mytool".to_string(),
+            args: vec!["-y".to_string(), "serve".to_string()],
+            env,
+            cwd: Some(PathBuf::from("/srv/work")),
+        },
+        source: PathBuf::from("/home/u/.gemini/config/mcp_config.json"),
+    };
+    let stdio_cmd = build_mcp_add_command("mytool", &stdio_srv, false);
+    assert_eq!(
+        stdio_cmd.args,
+        vec![
+            "mcp",
+            "add",
+            "mytool",
+            "--command",
+            "/usr/bin/env",
+            "--args=API_MODE=ro",
+            "--args=/usr/local/bin/mytool",
+            "--args=-y",
+            "--args=serve",
+            "--dir",
+            "/srv/work",
+        ]
+    );
+
+    let mut headers = BTreeMap::new();
+    headers.insert("X-Key".to_string(), "abc".to_string());
+    let http_srv = HostMcpServer {
+        name: "calendario".to_string(),
+        transport: HostMcpTransport::Http {
+            url: "https://192.168.1.111/mcp".to_string(),
+            headers,
+        },
+        source: PathBuf::from("/home/u/.gemini/config/mcp_config.json"),
+    };
+    let http_cmd = build_mcp_add_command("calendario", &http_srv, true);
+    assert!(http_cmd.args.contains(&"--skip-ssrf-check".to_string()));
+    assert!(http_cmd.args.contains(&"--skip-auth".to_string()));
+    assert!(http_cmd.args.contains(&"X-Key: abc".to_string()));
+
+    let mut existing = BTreeSet::new();
+    existing.insert("calendario".to_string());
+    existing.insert("mytool".to_string());
+    let mut registry = ManagedMcpRegistry::default();
+    registry.servers.insert(
+        "calendario".to_string(),
+        ManagedMcpRecord {
+            spec_hash: http_srv.spec_hash()?,
+            source: Some(http_srv.source.clone()),
+        },
+    );
+    // `mytool` exists in sbx but is NOT in husk's registry -> user-managed, must namespace!
+    let planned = plan_mcp_sync(
+        &Agent::Antigravity,
+        &[http_srv, stdio_srv],
+        &existing,
+        &registry,
+    )?;
+    assert_eq!(planned[0].sbx_name, "calendario");
+    assert_eq!(planned[0].action, McpSyncAction::Keep);
+    assert_eq!(planned[1].sbx_name, "husk-antigravity-mytool");
+    assert_eq!(planned[1].action, McpSyncAction::Add);
+
+    let global = GlobalConfig {
+        default_agent: Agent::Antigravity,
+        ..Default::default()
+    };
+    let eff =
+        EffectiveConfig::resolve(tmp.path().to_path_buf(), &global, None, &RunArgs::default())?;
+    assert!(eff.sync.skills);
+    assert!(eff.sync.mcp);
+    let net = resolve_network(&eff)?;
+    let kit = build_kit(&paths, &eff, &GitIdentity::default(), &net, true, true)?
+        .ok_or_else(|| anyhow::anyhow!("expected kit with MCP gateway startup hook"))?;
+    assert!(kit.kit_yaml.contains("startup:"));
+    assert!(kit.kit_yaml.contains("MCP_GATEWAY_URL"));
+    assert!(kit.kit_yaml.contains("sbx-mcp-gateway"));
+
+    let staged_claude_skills = stage_host_skills_from_items(
+        &tmp.path().join("sync-claude"),
+        &agent_skills_layout(&Agent::Claude, false),
+        &[],
+        &[],
+        true,
+    )?;
+    let eff_claude = EffectiveConfig::resolve(
+        tmp.path().to_path_buf(),
+        &global,
+        None,
+        &RunArgs {
+            agent: Some(Agent::Claude),
+            ..RunArgs::default()
+        },
+    )?;
+    let claude_create = build_create_command(
+        &eff_claude,
+        &GitIdentity::default(),
+        None,
+        None,
+        Some(&staged_claude_skills),
+        Some(&["pviz".to_string()]),
+    );
+    let claude_str = claude_create.format_shell();
+    assert!(claude_str.contains("--skills off"));
+    assert!(claude_str.contains("--static-mcp pviz"));
+    assert!(claude_str.contains(":/home/agent/.claude/skills:ro"));
+
+    let no_sync_cli = Cli::try_parse_from(["husk", "claude", "--no-sync-skills", "--no-sync-mcp"])?;
+    let eff_no_sync = EffectiveConfig::resolve(
+        tmp.path().to_path_buf(),
+        &global,
+        None,
+        &no_sync_cli.run_args,
+    )?;
+    assert!(!eff_no_sync.sync.skills);
+    assert!(!eff_no_sync.sync.mcp);
     Ok(())
 }

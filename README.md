@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-Interactive CLI wrapper for local [Docker Sandboxes (`sbx`)](https://docs.docker.com/ai/sandboxes/) with per-directory configs, git identity, network allowlists, host-binary kits, and Antigravity (`agy`) support.
+Interactive CLI wrapper for local [Docker Sandboxes (`sbx`)](https://docs.docker.com/ai/sandboxes/) with per-directory configs, git identity, network allowlists, host-binary kits, automatic host skills & MCP sync, and Antigravity (`agy`) support.
 
 ## Installation
 
@@ -33,4 +33,4 @@ From any project directory:
 | `husk inspect-bin <bin>` | Checks how host binaries would be packaged into a kit |
 | `husk auth <status\|import\|set>` | Manages host-side `sbx` credential proxy secrets safely across sandboxes |
 
-Configs live in `~/.config/husk/` (out of repo). Run `husk --help` for flags (`--agent`, `--bin`, `--allow`, `--offline`, `--clone`, `--dry-run`).
+Configs live in `~/.config/husk/` (out of repo). Host agent skills (and Antigravity plugins) and MCP servers are synced into each sandbox by default (`--no-sync-skills` / `--no-sync-mcp` to disable). Run `husk --help` for all flags (`--agent`, `--bin`, `--allow`, `--offline`, `--clone`, `--dry-run`).

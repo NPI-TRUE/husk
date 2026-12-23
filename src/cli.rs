@@ -145,6 +145,14 @@ pub struct RunArgs {
     #[arg(long)]
     pub clone: bool,
 
+    /// Skip syncing host agent skills into the sandbox for this run
+    #[arg(long)]
+    pub no_sync_skills: bool,
+
+    /// Skip syncing host agent MCP servers into the sandbox for this run
+    #[arg(long)]
+    pub no_sync_mcp: bool,
+
     /// Remove the sandbox automatically after the agent exits
     #[arg(long)]
     pub rm: bool,

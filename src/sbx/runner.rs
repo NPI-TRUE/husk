@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io::IsTerminal;
 use std::path::Path;
 
@@ -7,17 +8,24 @@ use inquire::Select;
 use crate::cli::RunArgs;
 use crate::config::network::resolve_network;
 use crate::config::schema::{
-    Agent, EffectiveConfig, ProjectConfig, SandboxState, effective_project_agents,
+    Agent, EffectiveConfig, ManagedMcpRecord, ManagedMcpRegistry, ProjectConfig, SandboxState,
+    effective_project_agents,
 };
 use crate::config::store::{
     AppPaths, canonicalize_project_dir, delete_project, delete_sandbox_state, global_exists,
-    load_global, load_project, load_sandbox_state, save_global, save_project, save_sandbox_state,
+    load_global, load_mcp_registry, load_project, load_sandbox_state, save_global,
+    save_mcp_registry, save_project, save_sandbox_state,
 };
 use crate::config::wizard::{run_global_wizard, run_project_wizard};
 use crate::inspect::git::resolve_git_identity;
-use crate::kit::builder::{build_kit, stage_antigravity_binary};
+use crate::inspect::host_sync::{
+    HostMcpServer, discover_host_mcps, discover_host_plugins, discover_host_skills,
+    sanitize_mcp_server_name,
+};
+use crate::kit::builder::{build_kit, stage_antigravity_binary, stage_host_skills};
 use crate::sbx::client::{
-    SbxClient, build_attach_command, build_create_command, build_network_policy_commands,
+    SbxClient, SbxCommand, build_attach_command, build_create_command, build_mcp_add_command,
+    build_network_policy_commands,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +34,99 @@ pub enum DriftStatus {
     NetworkOnly,
     Structural,
     UnknownState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpSyncAction {
+    Keep,
+    Add,
+    Replace,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedMcpSync {
+    pub sbx_name: String,
+    pub spec_hash: String,
+    pub action: McpSyncAction,
+    pub server: HostMcpServer,
+}
+
+pub fn plan_mcp_sync(
+    agent: &Agent,
+    host_servers: &[HostMcpServer],
+    existing_sbx_names: &BTreeSet<String>,
+    registry: &ManagedMcpRegistry,
+) -> Result<Vec<PlannedMcpSync>> {
+    let mut planned = Vec::with_capacity(host_servers.len());
+    let mut used_names = BTreeSet::new();
+
+    for server in host_servers {
+        let spec_hash = server.spec_hash()?;
+        let base_name = sanitize_mcp_server_name(&server.name);
+        let candidate = select_sbx_mcp_name(
+            agent,
+            &base_name,
+            &spec_hash,
+            &server.source,
+            existing_sbx_names,
+            registry,
+            &used_names,
+        );
+        used_names.insert(candidate.clone());
+
+        let action = if existing_sbx_names.contains(&candidate) {
+            match registry.servers.get(&candidate) {
+                Some(rec) if rec.spec_hash == spec_hash => McpSyncAction::Keep,
+                _ => McpSyncAction::Replace,
+            }
+        } else {
+            McpSyncAction::Add
+        };
+
+        planned.push(PlannedMcpSync {
+            sbx_name: candidate,
+            spec_hash,
+            action,
+            server: server.clone(),
+        });
+    }
+
+    Ok(planned)
+}
+
+fn select_sbx_mcp_name(
+    agent: &Agent,
+    base_name: &str,
+    spec_hash: &str,
+    source: &Path,
+    existing_sbx_names: &BTreeSet<String>,
+    registry: &ManagedMcpRegistry,
+    used_names: &BTreeSet<String>,
+) -> String {
+    let can_use_base = !used_names.contains(base_name)
+        && (!existing_sbx_names.contains(base_name)
+            || registry.servers.get(base_name).is_some_and(|rec| {
+                rec.spec_hash == spec_hash || rec.source.as_deref() == Some(source)
+            }));
+
+    if can_use_base {
+        return base_name.to_string();
+    }
+
+    let agent_prefix = sanitize_mcp_server_name(agent.as_str());
+    let namespaced = format!("husk-{agent_prefix}-{base_name}");
+    if !used_names.contains(&namespaced) {
+        return namespaced;
+    }
+
+    let mut idx = 2usize;
+    loop {
+        let numbered = format!("{namespaced}-{idx}");
+        if !used_names.contains(&numbered) {
+            return numbered;
+        }
+        idx += 1;
+    }
 }
 
 pub fn run_sandbox(paths: &AppPaths, args: &RunArgs, force_recreate: bool) -> Result<()> {
@@ -54,6 +155,13 @@ pub fn run_sandbox(paths: &AppPaths, args: &RunArgs, force_recreate: bool) -> Re
         None
     };
 
+    let staged_skills = stage_host_skills(paths, &effective, antigravity_host_mode, args.dry_run)?;
+    let host_mcps = if effective.sync.mcp {
+        discover_host_mcps(&effective.agent, &project_dir)
+    } else {
+        Vec::new()
+    };
+
     let built_kit = build_kit(
         paths,
         &effective,
@@ -69,27 +177,69 @@ pub fn run_sandbox(paths: &AppPaths, args: &RunArgs, force_recreate: bool) -> Re
         }
     }
 
-    let create_cmd = build_create_command(
-        &effective,
-        &git_identity,
-        built_kit.as_ref().map(|k| k.dir.as_path()),
-        staged_antigravity.as_ref(),
-    );
-    let policy_cmds = build_network_policy_commands(&effective.sandbox_name, &resolved_network);
-    let attach_cmd = build_attach_command(
-        &effective,
-        &git_identity,
-        antigravity_host_mode,
-        &args.agent_args,
-    );
-
     if args.dry_run {
+        let registry = load_mcp_registry(paths).unwrap_or_default();
+        let planned_mcps = if effective.sync.mcp {
+            plan_mcp_sync(&effective.agent, &host_mcps, &BTreeSet::new(), &registry)?
+        } else {
+            Vec::new()
+        };
+        let planned_mcp_names: Vec<String> =
+            planned_mcps.iter().map(|p| p.sbx_name.clone()).collect();
+        let mcp_cmds: Vec<SbxCommand> = planned_mcps
+            .iter()
+            .map(|p| build_mcp_add_command(&p.sbx_name, &p.server, false))
+            .collect();
+
+        let create_cmd = build_create_command(
+            &effective,
+            &git_identity,
+            built_kit.as_ref().map(|k| k.dir.as_path()),
+            staged_antigravity.as_ref(),
+            staged_skills.as_ref(),
+            Some(&planned_mcp_names),
+        );
+        let policy_cmds = build_network_policy_commands(&effective.sandbox_name, &resolved_network);
+        let attach_cmd = build_attach_command(
+            &effective,
+            &git_identity,
+            antigravity_host_mode,
+            &args.agent_args,
+        );
+
         println!("=== husk dry-run ===");
         println!("Workspace: {}", effective.project_path.display());
         println!("Sandbox:   {}", effective.sandbox_name);
         println!("Agent:     {}", effective.agent.display_label());
         if let Some(staged) = &staged_antigravity {
             println!("Antigravity host binary: {}", staged.host_binary.display());
+        }
+        if let Some(skills) = &staged_skills {
+            let names = if skills.skill_names.is_empty() {
+                "none found yet".to_string()
+            } else {
+                skills.skill_names.join(", ")
+            };
+            println!("Host skills ({}): {names}", skills.skill_names.len());
+            if !skills.plugin_names.is_empty() {
+                println!(
+                    "Host plugins ({}): {}",
+                    skills.plugin_names.len(),
+                    skills.plugin_names.join(", ")
+                );
+            }
+        }
+        if effective.sync.mcp {
+            if planned_mcps.is_empty() {
+                println!("Host MCPs: none found");
+            } else {
+                println!("Host MCPs ({}):", planned_mcps.len());
+                for item in &planned_mcps {
+                    println!("  - {} ({})", item.sbx_name, item.server.summary());
+                }
+            }
+        } else {
+            println!("Host MCPs: disabled");
         }
         if let Some(kit) = &built_kit {
             println!("\n--- Generated v3 Kit ({}) ---", kit.dir.display());
@@ -99,6 +249,9 @@ pub fn run_sandbox(paths: &AppPaths, args: &RunArgs, force_recreate: bool) -> Re
             }
         }
         println!("\n--- Commands ---");
+        for cmd in &mcp_cmds {
+            println!("{}", cmd.format_shell());
+        }
         println!("{}", create_cmd.format_shell());
         for cmd in &policy_cmds {
             println!("{}", cmd.format_shell());
@@ -110,6 +263,27 @@ pub fn run_sandbox(paths: &AppPaths, args: &RunArgs, force_recreate: bool) -> Re
     }
 
     let client = SbxClient::new();
+    let synced_mcp_names = if effective.sync.mcp {
+        sync_host_mcps(paths, &client, &effective.agent, &host_mcps)?
+    } else {
+        Vec::new()
+    };
+
+    let create_cmd = build_create_command(
+        &effective,
+        &git_identity,
+        built_kit.as_ref().map(|k| k.dir.as_path()),
+        staged_antigravity.as_ref(),
+        staged_skills.as_ref(),
+        Some(&synced_mcp_names),
+    );
+    let policy_cmds = build_network_policy_commands(&effective.sandbox_name, &resolved_network);
+    let attach_cmd = build_attach_command(
+        &effective,
+        &git_identity,
+        antigravity_host_mode,
+        &args.agent_args,
+    );
 
     if !resolved_network.allow_all
         && !resolved_network.offline
@@ -142,6 +316,7 @@ pub fn run_sandbox(paths: &AppPaths, args: &RunArgs, force_recreate: bool) -> Re
             &structural_hash,
             &network_hash,
             current_kit_dir,
+            &synced_mcp_names,
         );
         match drift {
             DriftStatus::InSync => {
@@ -226,6 +401,7 @@ pub fn run_sandbox(paths: &AppPaths, args: &RunArgs, force_recreate: bool) -> Re
                 structural_hash,
                 network_hash,
                 kit_dir: built_kit.as_ref().map(|k| k.dir.clone()),
+                mcp_servers: synced_mcp_names,
             },
         )?;
     }
@@ -318,12 +494,38 @@ pub fn show_status(
     .ok()
     .flatten()
     .map(|k| k.dir);
+    let host_skills = if effective.sync.skills {
+        discover_host_skills(&effective.agent)
+    } else {
+        Vec::new()
+    };
+    let host_plugins = if effective.sync.skills {
+        discover_host_plugins(&effective.agent)
+    } else {
+        Vec::new()
+    };
+    let host_mcps = if effective.sync.mcp {
+        discover_host_mcps(&effective.agent, &project_dir)
+    } else {
+        Vec::new()
+    };
+    let expected_mcp_names = if effective.sync.mcp {
+        let registry = load_mcp_registry(paths).unwrap_or_default();
+        let existing_names = client.mcp_list_names().unwrap_or_default();
+        plan_mcp_sync(&effective.agent, &host_mcps, &existing_names, &registry)
+            .map(|items| items.into_iter().map(|i| i.sbx_name).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     let drift = if exists {
         evaluate_drift(
             state.as_ref(),
             &effective.structural_hash()?,
             &effective.network_hash()?,
             expected_kit_dir.as_deref(),
+            &expected_mcp_names,
         )
     } else {
         DriftStatus::InSync
@@ -457,6 +659,44 @@ pub fn show_status(
     if !effective.kit.files.is_empty() {
         println!("Extra kit files: {}", effective.kit.files.len());
     }
+    if effective.sync.skills {
+        let skill_summary = if host_skills.is_empty() {
+            "none".to_string()
+        } else {
+            host_skills
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        println!(
+            "Host skills:     enabled ({}: {skill_summary})",
+            host_skills.len()
+        );
+        if !host_plugins.is_empty() {
+            let plugin_summary = host_plugins
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("Host plugins:    {} ({plugin_summary})", host_plugins.len());
+        }
+    } else {
+        println!("Host skills:     disabled");
+    }
+    if effective.sync.mcp {
+        let mcp_summary = if expected_mcp_names.is_empty() {
+            "none".to_string()
+        } else {
+            expected_mcp_names.join(", ")
+        };
+        println!(
+            "Host MCPs:       enabled ({}: {mcp_summary})",
+            expected_mcp_names.len()
+        );
+    } else {
+        println!("Host MCPs:       disabled");
+    }
     Ok(())
 }
 
@@ -544,16 +784,120 @@ pub fn init_or_edit_config(paths: &AppPaths, global_scope: bool, dir: Option<&Pa
     Ok(())
 }
 
+fn sync_host_mcps(
+    paths: &AppPaths,
+    client: &SbxClient,
+    agent: &Agent,
+    host_servers: &[HostMcpServer],
+) -> Result<Vec<String>> {
+    if host_servers.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let existing_names = match client.mcp_list_names() {
+        Ok(names) => names,
+        Err(err) => {
+            eprintln!("Warning: could not list existing sbx MCP servers: {err}");
+            BTreeSet::new()
+        }
+    };
+    let mut registry = load_mcp_registry(paths).unwrap_or_default();
+    let planned = plan_mcp_sync(agent, host_servers, &existing_names, &registry)?;
+    let interactive = std::io::stdin().is_terminal();
+
+    let mut synced = Vec::with_capacity(planned.len());
+    let mut registry_dirty = false;
+
+    for item in planned {
+        match item.action {
+            McpSyncAction::Keep => {
+                synced.push(item.sbx_name);
+            }
+            McpSyncAction::Replace => {
+                if let Err(err) = client.mcp_remove(&item.sbx_name) {
+                    eprintln!(
+                        "Warning: failed to remove outdated MCP server '{}' from sbx: {err}",
+                        item.sbx_name
+                    );
+                    continue;
+                }
+                let add_cmd = build_mcp_add_command(&item.sbx_name, &item.server, !interactive);
+                println!(
+                    "Syncing updated host MCP server '{}' into sbx...",
+                    item.sbx_name
+                );
+                match client.mcp_add(&add_cmd, interactive) {
+                    Ok(()) => {
+                        registry.servers.insert(
+                            item.sbx_name.clone(),
+                            ManagedMcpRecord {
+                                spec_hash: item.spec_hash,
+                                source: Some(item.server.source.clone()),
+                            },
+                        );
+                        registry_dirty = true;
+                        synced.push(item.sbx_name);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "Warning: failed to sync MCP server '{}' into sbx: {err}",
+                            item.sbx_name
+                        );
+                    }
+                }
+            }
+            McpSyncAction::Add => {
+                let add_cmd = build_mcp_add_command(&item.sbx_name, &item.server, !interactive);
+                println!("Syncing host MCP server '{}' into sbx...", item.sbx_name);
+                match client.mcp_add(&add_cmd, interactive) {
+                    Ok(()) => {
+                        registry.servers.insert(
+                            item.sbx_name.clone(),
+                            ManagedMcpRecord {
+                                spec_hash: item.spec_hash,
+                                source: Some(item.server.source.clone()),
+                            },
+                        );
+                        registry_dirty = true;
+                        synced.push(item.sbx_name);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "Warning: failed to sync MCP server '{}' into sbx: {err}",
+                            item.sbx_name
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if registry_dirty {
+        save_mcp_registry(paths, &registry)?;
+    }
+
+    Ok(synced)
+}
+
 pub fn evaluate_drift(
     state: Option<&SandboxState>,
     structural_hash: &str,
     network_hash: &str,
     current_kit_dir: Option<&Path>,
+    current_mcp_servers: &[String],
 ) -> DriftStatus {
     let Some(saved) = state else {
         return DriftStatus::UnknownState;
     };
-    if saved.structural_hash != structural_hash || saved.kit_dir.as_deref() != current_kit_dir {
+    let mut saved_mcps = saved.mcp_servers.clone();
+    saved_mcps.sort();
+    let mut current_mcps = current_mcp_servers.to_vec();
+    current_mcps.sort();
+
+    if saved.structural_hash != structural_hash
+        || saved.kit_dir.as_deref() != current_kit_dir
+        || saved_mcps != current_mcps
+    {
         DriftStatus::Structural
     } else if saved.network_hash != network_hash {
         DriftStatus::NetworkOnly

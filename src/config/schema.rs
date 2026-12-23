@@ -232,6 +232,33 @@ pub struct SandboxConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostSyncConfig {
+    /// Sync host agent skills (and Antigravity plugins) into the sandbox read-only
+    #[serde(default = "default_true")]
+    pub skills: bool,
+    /// Sync host agent MCP servers into the sandbox via sbx's host MCP gateway
+    #[serde(default = "default_true")]
+    pub mcp: bool,
+}
+
+impl Default for HostSyncConfig {
+    fn default() -> Self {
+        Self {
+            skills: true,
+            mcp: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProjectSyncOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AntigravityConfig {
     /// Optional OCI, git, or local kit reference to launch instead of staging the host `agy` binary
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -277,6 +304,8 @@ pub struct GlobalConfig {
     #[serde(default)]
     pub sandbox: SandboxConfig,
     #[serde(default)]
+    pub sync: HostSyncConfig,
+    #[serde(default)]
     pub antigravity: AntigravityConfig,
 }
 
@@ -293,6 +322,7 @@ impl Default for GlobalConfig {
             network: NetworkConfig::default(),
             kit: KitConfig::default(),
             sandbox: SandboxConfig::default(),
+            sync: HostSyncConfig::default(),
             antigravity: AntigravityConfig::default(),
         }
     }
@@ -416,6 +446,8 @@ pub struct ProjectConfig {
     pub kit: ProjectKitOverride,
     #[serde(default)]
     pub sandbox: ProjectSandboxOverride,
+    #[serde(default)]
+    pub sync: ProjectSyncOverride,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antigravity: Option<AntigravityConfig>,
 }
@@ -432,6 +464,7 @@ impl ProjectConfig {
             network: ProjectNetworkOverride::default(),
             kit: ProjectKitOverride::default(),
             sandbox: ProjectSandboxOverride::default(),
+            sync: ProjectSyncOverride::default(),
             antigravity: None,
         }
     }
@@ -529,6 +562,7 @@ pub struct EffectiveConfig {
     pub network: EffectiveNetwork,
     pub kit: KitConfig,
     pub sandbox: SandboxConfig,
+    pub sync: HostSyncConfig,
     pub antigravity: AntigravityConfig,
     pub rm_after_exit: bool,
 }
@@ -696,6 +730,14 @@ impl EffectiveConfig {
             .and_then(|p| p.sandbox.memory.clone())
             .or_else(|| global.sandbox.memory.clone());
 
+        let sync = HostSyncConfig {
+            skills: !cli.no_sync_skills
+                && project
+                    .and_then(|p| p.sync.skills)
+                    .unwrap_or(global.sync.skills),
+            mcp: !cli.no_sync_mcp && project.and_then(|p| p.sync.mcp).unwrap_or(global.sync.mcp),
+        };
+
         Ok(Self {
             project_path,
             sandbox_name,
@@ -721,6 +763,7 @@ impl EffectiveConfig {
                 mounts,
                 ports,
             },
+            sync,
             antigravity,
             rm_after_exit: cli.rm,
         })
@@ -735,6 +778,7 @@ impl EffectiveConfig {
             git: &'a GitConfig,
             kit: &'a KitConfig,
             sandbox: &'a SandboxConfig,
+            sync: &'a HostSyncConfig,
             antigravity: &'a AntigravityConfig,
         }
         let payload = serde_json::to_vec(&Structural {
@@ -743,6 +787,7 @@ impl EffectiveConfig {
             git: &self.git,
             kit: &self.kit,
             sandbox: &self.sandbox,
+            sync: &self.sync,
             antigravity: &self.antigravity,
         })?;
         Ok(sha256_hex(&payload))
@@ -763,6 +808,21 @@ pub struct SandboxState {
     pub network_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kit_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ManagedMcpRegistry {
+    #[serde(default)]
+    pub servers: BTreeMap<String, ManagedMcpRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedMcpRecord {
+    pub spec_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PathBuf>,
 }
 
 /// Derives a deterministic, sbx-compliant sandbox name (2-63 ASCII chars).

@@ -53,6 +53,8 @@ pub struct NetworkPhaseRules {
 pub struct LifecycleConfig {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub install: Vec<LifecycleCommand>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub startup: Vec<StartupCommand>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -62,6 +64,17 @@ pub struct LifecycleCommand {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
     pub command: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct StartupCommand {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background: Option<bool>,
+    pub command: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

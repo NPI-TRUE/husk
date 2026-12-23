@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -6,7 +7,10 @@ use anyhow::{Context, Result, bail};
 use crate::config::network::ResolvedNetwork;
 use crate::config::schema::EffectiveConfig;
 use crate::inspect::git::GitIdentity;
-use crate::kit::builder::{ANTIGRAVITY_CONTAINER_BIN, ANTIGRAVITY_MOUNT_TARGET, StagedAntigravity};
+use crate::inspect::host_sync::{HostMcpServer, HostMcpTransport};
+use crate::kit::builder::{
+    ANTIGRAVITY_CONTAINER_BIN, ANTIGRAVITY_MOUNT_TARGET, StagedAntigravity, StagedHostSkills,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SbxCommand {
@@ -160,6 +164,89 @@ impl SbxClient {
         }
         self.run_interactive(&SbxCommand { args })
     }
+
+    pub fn mcp_list_names(&self) -> Result<BTreeSet<String>> {
+        let output = self.run_capture(&SbxCommand::new(["mcp", "ls", "--quiet"]))?;
+        let names = output
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        Ok(names)
+    }
+
+    pub fn mcp_add(&self, cmd: &SbxCommand, interactive: bool) -> Result<()> {
+        if interactive {
+            self.run_interactive(cmd)
+        } else {
+            self.run_capture(cmd)?;
+            Ok(())
+        }
+    }
+
+    pub fn mcp_remove(&self, name: &str) -> Result<()> {
+        let cmd = build_mcp_remove_command(name);
+        self.run_capture(&cmd)?;
+        Ok(())
+    }
+}
+
+pub fn build_mcp_add_command(
+    sbx_name: &str,
+    server: &HostMcpServer,
+    non_interactive: bool,
+) -> SbxCommand {
+    let mut args = vec!["mcp".to_string(), "add".to_string(), sbx_name.to_string()];
+    match &server.transport {
+        HostMcpTransport::Stdio {
+            command,
+            args: cmd_args,
+            env,
+            cwd,
+        } => {
+            if env.is_empty() {
+                args.push("--command".to_string());
+                args.push(command.clone());
+                for a in cmd_args {
+                    args.push(format!("--args={a}"));
+                }
+            } else {
+                args.push("--command".to_string());
+                args.push("/usr/bin/env".to_string());
+                for (k, v) in env {
+                    args.push(format!("--args={k}={v}"));
+                }
+                args.push(format!("--args={command}"));
+                for a in cmd_args {
+                    args.push(format!("--args={a}"));
+                }
+            }
+            if let Some(dir) = cwd {
+                args.push("--dir".to_string());
+                args.push(dir.to_string_lossy().to_string());
+            }
+        }
+        HostMcpTransport::Http { url, headers } => {
+            args.push("--url".to_string());
+            args.push(url.clone());
+            for (k, v) in headers {
+                args.push("--header".to_string());
+                args.push(format!("{k}: {v}"));
+            }
+            if server.is_private_network_url() {
+                args.push("--skip-ssrf-check".to_string());
+            }
+            if non_interactive {
+                args.push("--skip-auth".to_string());
+            }
+        }
+    }
+    SbxCommand { args }
+}
+
+pub fn build_mcp_remove_command(sbx_name: &str) -> SbxCommand {
+    SbxCommand::new(["mcp", "rm", "--force", sbx_name])
 }
 
 pub fn build_remove_command(sandbox_name: &str) -> SbxCommand {
@@ -171,6 +258,8 @@ pub fn build_create_command(
     git_identity: &GitIdentity,
     kit_dir: Option<&Path>,
     staged_antigravity: Option<&StagedAntigravity>,
+    staged_skills: Option<&StagedHostSkills>,
+    static_mcp_servers: Option<&[String]>,
 ) -> SbxCommand {
     let mut args: Vec<String> = vec![
         "create".to_string(),
@@ -201,6 +290,18 @@ pub fn build_create_command(
         args.push("--kit".to_string());
         args.push(dir.to_string_lossy().to_string());
     }
+    if staged_skills.is_some_and(|s| s.disable_sbx_skills_store) {
+        args.push("--skills".to_string());
+        args.push("off".to_string());
+    }
+    if let Some(servers) = static_mcp_servers {
+        args.push("--static-mcp".to_string());
+        if servers.is_empty() {
+            args.push("none".to_string());
+        } else {
+            args.push(servers.join(","));
+        }
+    }
 
     let agent_target = if effective.agent.is_antigravity() {
         effective
@@ -220,6 +321,16 @@ pub fn build_create_command(
             "{}:{ANTIGRAVITY_MOUNT_TARGET}:ro",
             staged.host_dir.to_string_lossy()
         ));
+    }
+
+    if let Some(skills) = staged_skills {
+        for mount in &skills.mounts {
+            args.push(format!(
+                "{}:{}:ro",
+                mount.host_dir.to_string_lossy(),
+                mount.container_target
+            ));
+        }
     }
 
     for mount in &effective.sandbox.mounts {
