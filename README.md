@@ -1,4 +1,10 @@
-# husk
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
+    <img src="assets/logo.svg" alt="husk" height="68">
+  </picture>
+</p>
 
 Interactive CLI wrapper for local [Docker Sandboxes (`sbx`)](https://docs.docker.com/ai/sandboxes/) with per-directory configs, git identity, network allowlists, host-binary kits, and Antigravity (`agy`) support.
 
