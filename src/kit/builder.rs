@@ -16,8 +16,8 @@ use crate::inspect::host_sync::{
     discover_host_skills,
 };
 use crate::kit::spec::{
-    CapabilityConfig, CredentialConfig, KIT_V3_DOCKERFILE, KitCapability, KitSpecV3,
-    LifecycleCommand, LifecycleConfig, NetworkPhaseRules, NetworkPolicyConfig,
+    CapabilityConfig, CredentialConfig, CredentialFieldValue, KIT_V3_DOCKERFILE, KitCapability,
+    KitSpecV3, LifecycleCommand, LifecycleConfig, NetworkPhaseRules, NetworkPolicyConfig,
     OAuthCredentialConfig, OAuthCredentialFile, OAuthSentinels, OAuthTokenEndpoint, StartupCommand,
 };
 
@@ -528,11 +528,29 @@ pub fn parse_file_mapping(raw: &str) -> Result<FileMapping> {
 }
 
 fn build_antigravity_oauth_capability() -> KitCapability {
+    // Omit `expiry`: sbx renders `{{.ExpiresAt}}` as an epoch-ms integer, which Go's `time.Time`
+    // in `agy` rejects; leaving it unset makes `agy` refresh immediately through the sbx proxy.
+    let mut token = BTreeMap::new();
+    token.insert(
+        "access_token".to_string(),
+        CredentialFieldValue::String("{{.AccessToken}}".to_string()),
+    );
+    token.insert(
+        "refresh_token".to_string(),
+        CredentialFieldValue::String("{{.RefreshToken}}".to_string()),
+    );
+    token.insert(
+        "token_type".to_string(),
+        CredentialFieldValue::String("Bearer".to_string()),
+    );
+
     let mut structure = BTreeMap::new();
-    structure.insert("access_token".to_string(), "{{.AccessToken}}".to_string());
-    structure.insert("refresh_token".to_string(), "{{.RefreshToken}}".to_string());
-    structure.insert("token_type".to_string(), "Bearer".to_string());
-    structure.insert("expiry".to_string(), "{{.ExpiresAt}}".to_string());
+    structure.insert("token".to_string(), CredentialFieldValue::Object(token));
+    structure.insert(
+        "auth_method".to_string(),
+        CredentialFieldValue::String("consumer".to_string()),
+    );
+    structure.insert("unified".to_string(), CredentialFieldValue::Bool(true));
 
     KitCapability {
         cap_type: "com.docker.sandbox/credential@1".to_string(),
@@ -547,10 +565,14 @@ fn build_antigravity_oauth_capability() -> KitCapability {
                     path: "/token".to_string(),
                 },
                 resource_hosts: vec![
+                    "aicode.googleapis.com".to_string(),
+                    "aicode-webchannel.googleapis.com".to_string(),
+                    "businessaicode.googleapis.com".to_string(),
                     "cloudaicompanion.googleapis.com".to_string(),
                     "cloudcode-pa.googleapis.com".to_string(),
                     "daily-cloudcode-pa.googleapis.com".to_string(),
                     "generativelanguage.googleapis.com".to_string(),
+                    "people.googleapis.com".to_string(),
                     "www.googleapis.com".to_string(),
                 ],
                 sentinels: OAuthSentinels {

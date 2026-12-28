@@ -108,9 +108,17 @@ pub struct OAuthSentinels {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum CredentialFieldValue {
+    String(String),
+    Bool(bool),
+    Object(BTreeMap<String, CredentialFieldValue>),
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct OAuthCredentialFile {
     pub path: String,
-    pub structure: BTreeMap<String, String>,
+    pub structure: BTreeMap<String, CredentialFieldValue>,
 }
 
 impl KitSpecV3 {

@@ -418,6 +418,46 @@ fn emits_oauth_credential_proxy_capability_for_antigravity() -> Result<()> {
             .kit_yaml
             .contains("~/.gemini/antigravity-cli/antigravity-oauth-token")
     );
+    assert!(
+        !kit_enabled.kit_yaml.contains("ExpiresAt"),
+        "expiry must not use sbx's integer ExpiresAt template variable"
+    );
+
+    let parsed: serde_yaml::Value = serde_yaml::from_str(&kit_enabled.kit_yaml)?;
+    let capabilities = parsed["capabilities"]
+        .as_sequence()
+        .ok_or_else(|| anyhow::anyhow!("expected capabilities sequence"))?;
+    let cred_cap = capabilities
+        .iter()
+        .find(|cap| cap["type"].as_str() == Some("com.docker.sandbox/credential@1"))
+        .ok_or_else(|| anyhow::anyhow!("expected credential capability"))?;
+    let oauth = &cred_cap["config"]["oauth"];
+    let structure = &oauth["credentialFile"]["structure"];
+    assert_eq!(structure["auth_method"].as_str(), Some("consumer"));
+    assert_eq!(structure["unified"].as_bool(), Some(true));
+    assert_eq!(
+        structure["token"]["access_token"].as_str(),
+        Some("{{.AccessToken}}")
+    );
+    assert_eq!(
+        structure["token"]["refresh_token"].as_str(),
+        Some("{{.RefreshToken}}")
+    );
+    assert_eq!(structure["token"]["token_type"].as_str(), Some("Bearer"));
+    assert!(structure["token"].get("expiry").is_none());
+    assert!(structure.get("expiry").is_none());
+
+    let resource_hosts: Vec<&str> = oauth["resourceHosts"]
+        .as_sequence()
+        .ok_or_else(|| anyhow::anyhow!("expected resourceHosts sequence"))?
+        .iter()
+        .filter_map(serde_yaml::Value::as_str)
+        .collect();
+    assert!(resource_hosts.contains(&"aicode.googleapis.com"));
+    assert!(resource_hosts.contains(&"businessaicode.googleapis.com"));
+    assert!(resource_hosts.contains(&"daily-cloudcode-pa.googleapis.com"));
+    assert!(resource_hosts.contains(&"people.googleapis.com"));
+    assert!(resource_hosts.contains(&"www.googleapis.com"));
 
     let global_disabled = GlobalConfig {
         default_agent: Agent::Antigravity,
