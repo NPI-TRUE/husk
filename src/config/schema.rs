@@ -266,7 +266,7 @@ pub struct AntigravityConfig {
     /// Optional explicit path to the host `agy` binary (defaults to PATH / ~/.local/bin/agy)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary_path: Option<PathBuf>,
-    /// Copy `~/.gemini/antigravity-cli/settings.json` into the generated kit when present
+    /// Copy host Antigravity CLI settings, onboarding state, and themes into the generated kit when present
     #[serde(default)]
     pub copy_settings: bool,
     /// Use the host-side sbx OAuth credential proxy so raw tokens never enter the sandbox

@@ -25,7 +25,8 @@ use husk::inspect::host_sync::{
     discover_host_plugins_from_home, discover_host_skills_from_home, is_private_or_local_url,
 };
 use husk::kit::builder::{
-    ANTIGRAVITY_CONTAINER_BIN, build_kit, parse_file_mapping, shell_single_quote,
+    ANTIGRAVITY_CONTAINER_BIN, build_kit, build_kit_with_host_home,
+    merge_trusted_workspace_into_settings, parse_file_mapping, shell_single_quote,
     stage_host_skills_from_items,
 };
 use husk::sbx::client::{
@@ -1556,5 +1557,147 @@ fn tolerates_rules_already_removed_outside_husk() -> Result<()> {
         assert!(host.rules("allow")?.is_empty());
         assert_eq!(host.rules("deny")?, BTreeSet::from(["**".to_string()]));
     }
+    Ok(())
+}
+
+#[test]
+fn copies_antigravity_settings_onboarding_themes_and_trusts_project_workspace() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let paths = AppPaths::from_roots(tmp.path().join("cfg"), tmp.path().join("cache"));
+    let host_home = tmp.path().join("home");
+    let project_dir = tmp.path().join("fresh-project");
+    fs::create_dir_all(&project_dir)?;
+
+    let agy_dir = host_home.join(".gemini/antigravity-cli");
+    let cfg_dir = host_home.join(".gemini/config");
+    fs::create_dir_all(agy_dir.join("cache"))?;
+    fs::create_dir_all(agy_dir.join("themes"))?;
+    fs::create_dir_all(&cfg_dir)?;
+
+    let host_settings = br#"{"colorScheme":"tokyo night","trustedWorkspaces":["/other/project"]}"#;
+    fs::write(agy_dir.join("settings.json"), host_settings)?;
+    let host_onboarding = br#"{"consumerOnboardingComplete":true,"enterpriseOnboardingComplete":true,"onboardingComplete":true}"#;
+    fs::write(agy_dir.join("cache/onboarding.json"), host_onboarding)?;
+    fs::write(agy_dir.join("themes/my-theme.json"), r#"{"name":"custom"}"#)?;
+    fs::write(agy_dir.join("themes/.hidden.json"), "ignored")?;
+    fs::write(
+        cfg_dir.join("config.json"),
+        r#"{"plugins":{"swarm":{"enabled":true}}}"#,
+    )?;
+    fs::write(cfg_dir.join(".migrated"), "")?;
+
+    let global = GlobalConfig {
+        default_agent: Agent::Antigravity,
+        antigravity: AntigravityConfig {
+            copy_settings: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let eff = EffectiveConfig::resolve(project_dir.clone(), &global, None, &RunArgs::default())?;
+    let net = resolve_network(&eff)?;
+
+    let kit = build_kit_with_host_home(
+        &paths,
+        &eff,
+        &GitIdentity::default(),
+        &net,
+        true,
+        false,
+        Some(&host_home),
+    )?
+    .ok_or_else(|| anyhow::anyhow!("expected generated antigravity kit"))?;
+
+    assert!(kit.has_dockerfile);
+    let rootfs = kit.dir.join("rootfs/home/agent");
+
+    let staged_settings: serde_json::Value = serde_json::from_str(&fs::read_to_string(
+        rootfs.join(".gemini/antigravity-cli/settings.json"),
+    )?)?;
+    assert_eq!(staged_settings["colorScheme"].as_str(), Some("tokyo night"));
+    let trusted: Vec<&str> = staged_settings["trustedWorkspaces"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("expected trustedWorkspaces array"))?
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    let project_str = project_dir.to_string_lossy().to_string();
+    assert_eq!(trusted, vec!["/other/project", project_str.as_str()]);
+    assert_eq!(fs::read(agy_dir.join("settings.json"))?, host_settings);
+
+    assert_eq!(
+        fs::read(rootfs.join(".gemini/antigravity-cli/cache/onboarding.json"))?,
+        host_onboarding
+    );
+    assert!(
+        rootfs
+            .join(".gemini/antigravity-cli/themes/my-theme.json")
+            .is_file()
+    );
+    assert!(
+        !rootfs
+            .join(".gemini/antigravity-cli/themes/.hidden.json")
+            .exists()
+    );
+    assert!(rootfs.join(".gemini/config/config.json").is_file());
+    assert!(rootfs.join(".gemini/config/.migrated").is_file());
+
+    assert!(
+        kit.kit_yaml
+            .contains("'/home/agent/.gemini/antigravity-cli/cache'")
+    );
+    assert!(
+        kit.kit_yaml
+            .contains("'/home/agent/.gemini/antigravity-cli/cache/onboarding.json'")
+    );
+    assert!(
+        kit.kit_yaml
+            .contains("'/home/agent/.gemini/antigravity-cli/themes/my-theme.json'")
+    );
+    assert!(
+        kit.kit_yaml
+            .contains("'/home/agent/.gemini/config/config.json'")
+    );
+    assert!(
+        kit.kit_yaml
+            .contains("'/home/agent/.gemini/config/.migrated'")
+    );
+
+    // Synthesize onboarding.json when host has settings.json but no onboarding.json yet.
+    fs::remove_file(agy_dir.join("cache/onboarding.json"))?;
+    let kit_fallback = build_kit_with_host_home(
+        &paths,
+        &eff,
+        &GitIdentity::default(),
+        &net,
+        true,
+        false,
+        Some(&host_home),
+    )?
+    .ok_or_else(|| anyhow::anyhow!("expected fallback antigravity kit"))?;
+    let fallback_onboarding: serde_json::Value = serde_json::from_str(&fs::read_to_string(
+        kit_fallback
+            .dir
+            .join("rootfs/home/agent/.gemini/antigravity-cli/cache/onboarding.json"),
+    )?)?;
+    assert_eq!(
+        fallback_onboarding["onboardingComplete"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        fallback_onboarding["consumerOnboardingComplete"].as_bool(),
+        Some(true)
+    );
+
+    // Deduplication check for trustedWorkspaces helper.
+    let deduped: serde_json::Value =
+        serde_json::from_slice(&merge_trusted_workspace_into_settings(
+            br#"{"trustedWorkspaces":["/repo/a"]}"#,
+            PathBuf::from("/repo/a").as_path(),
+        ))?;
+    assert_eq!(
+        deduped["trustedWorkspaces"].as_array().map(Vec::len),
+        Some(1)
+    );
     Ok(())
 }

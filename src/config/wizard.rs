@@ -345,7 +345,7 @@ fn prompt_antigravity(current: &AntigravityConfig) -> Result<AntigravityConfig> 
     .prompt()?;
 
     let copy_settings = Confirm::new(
-        "Copy ~/.gemini/antigravity-cli/settings.json into the sandbox kit when present?",
+        "Copy host Antigravity CLI settings, onboarding state, and themes into the sandbox kit when present?",
     )
     .with_default(current.copy_settings)
     .prompt()?;
