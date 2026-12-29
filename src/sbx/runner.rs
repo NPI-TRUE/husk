@@ -1086,7 +1086,11 @@ pub fn remove_current_sandbox(
     Ok(())
 }
 
-fn remove_single_sandbox(paths: &AppPaths, client: &SbxClient, sandbox_name: &str) -> Result<()> {
+pub(crate) fn remove_single_sandbox(
+    paths: &AppPaths,
+    client: &SbxClient,
+    sandbox_name: &str,
+) -> Result<()> {
     if client.sandbox_exists(sandbox_name)? {
         client.remove_sandbox(sandbox_name)?;
         println!("Removed sandbox '{sandbox_name}'.");

@@ -31,8 +31,9 @@ use husk::kit::builder::{
 };
 use husk::sbx::client::{
     build_attach_command, build_bash_command, build_create_command, build_mcp_add_command,
-    build_network_policy_commands, build_remove_command,
+    build_network_policy_commands, build_remove_command, parse_sandbox_listing,
 };
+use husk::sbx::open::{format_sandbox_labels, husk_run_args};
 use husk::sbx::runner::{
     DriftStatus, McpSyncAction, collect_project_sandbox_candidates, evaluate_drift,
     persist_last_used_agent, plan_mcp_sync, resolve_existing_project_sandboxes,
@@ -1699,5 +1700,80 @@ fn copies_antigravity_settings_onboarding_themes_and_trusts_project_workspace() 
         deduped["trustedWorkspaces"].as_array().map(Vec::len),
         Some(1)
     );
+    Ok(())
+}
+
+#[test]
+fn open_lists_sandboxes_from_sbx_json() -> Result<()> {
+    assert!(matches!(
+        Cli::try_parse_from(["husk", "open"])?.command,
+        Some(Command::Open)
+    ));
+
+    let sandboxes = parse_sandbox_listing(
+        r#"[
+          {"name": "husk-claude-demo-123456", "id": "1", "agent": "claude", "status": "running",
+           "workspaces": ["/work/demo", "/cache/skills:/home/agent/.claude/skills:ro"]},
+          {"name": "other", "agent": "shell", "status": "stopped"}
+        ]"#,
+    )?;
+    assert_eq!(
+        format_sandbox_labels(&sandboxes),
+        [
+            "husk-claude-demo-123456  claude  running  /work/demo",
+            "other                    shell   stopped  -",
+        ]
+    );
+    assert!(parse_sandbox_listing("[]")?.is_empty());
+    assert!(parse_sandbox_listing("not json").is_err());
+    Ok(())
+}
+
+#[test]
+fn open_targets_the_project_and_agent_of_husk_sandboxes() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let paths = AppPaths::from_roots(tmp.path().join("config"), tmp.path().join("cache"));
+    let project_dir = tmp.path().join("demo");
+    fs::create_dir_all(&project_dir)?;
+
+    let mut project = ProjectConfig::new(project_dir.clone());
+    project.sandbox_name = Some("custom".to_string());
+    save_project(&paths, &project)?;
+
+    for name in [
+        derive_sandbox_name(&Agent::Antigravity, &project_dir),
+        derive_custom_sandbox_name("custom", &Agent::Antigravity),
+    ] {
+        assert!(husk_run_args(&paths, &name)?.is_none(), "untracked: {name}");
+        save_sandbox_state(
+            &paths,
+            &SandboxState {
+                sandbox_name: name.clone(),
+                project_path: project_dir.clone(),
+                structural_hash: String::new(),
+                network_hash: String::new(),
+                network_rules: None,
+                kit_allow: BTreeSet::new(),
+                kit_dir: None,
+                mcp_servers: Vec::new(),
+            },
+        )?;
+        let args = husk_run_args(&paths, &name)?
+            .ok_or_else(|| anyhow::anyhow!("{name} should be recognised"))?;
+        assert_eq!(args.agent, Some(Agent::Antigravity));
+        assert_eq!(args.dir.as_ref(), Some(&project_dir));
+
+        let effective = EffectiveConfig::resolve(
+            project_dir.clone(),
+            &load_global(&paths)?,
+            load_project(&paths, &project_dir)?.as_ref(),
+            &args,
+        )?;
+        assert_eq!(effective.sandbox_name, name);
+    }
+
+    fs::remove_dir_all(&project_dir)?;
+    let name = derive_sandbox_name(&Agent::Antigravity, &project_dir);
+    assert!(husk_run_args(&paths, &name)?.is_none());
     Ok(())
 }

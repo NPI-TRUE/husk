@@ -92,6 +92,31 @@ impl fmt::Display for CommandExit {
 
 impl std::error::Error for CommandExit {}
 
+/// A sandbox as reported by `sbx ls --json`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct SandboxListing {
+    pub name: String,
+    #[serde(default)]
+    pub agent: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub workspaces: Vec<String>,
+}
+
+impl SandboxListing {
+    /// Host path of the main workspace, without its `:TARGET` and `:ro` suffixes.
+    pub fn project_dir(&self) -> Option<&str> {
+        self.workspaces
+            .first()
+            .and_then(|workspace| workspace.split(':').next())
+    }
+}
+
+pub fn parse_sandbox_listing(json: &str) -> Result<Vec<SandboxListing>> {
+    serde_json::from_str(json).context("unexpected output from `sbx ls --json`")
+}
+
 pub struct SbxClient {
     binary: String,
 }
@@ -246,6 +271,10 @@ impl SbxClient {
         Ok(names)
     }
 
+    pub fn list_sandboxes(&self) -> Result<Vec<SandboxListing>> {
+        parse_sandbox_listing(&self.run_capture(&SbxCommand::new(["ls", "--json"]))?)
+    }
+
     pub fn read_global_policy_text(&self) -> Option<String> {
         let output = Command::new(&self.binary)
             .args(["policy", "ls"])
@@ -366,6 +395,10 @@ pub fn build_mcp_remove_command(sbx_name: &str) -> SbxCommand {
 
 pub fn build_remove_command(sandbox_name: &str) -> SbxCommand {
     SbxCommand::new(["rm", "--force", sandbox_name])
+}
+
+pub fn build_enter_command(sandbox_name: &str) -> SbxCommand {
+    SbxCommand::new(["run", "--name", sandbox_name])
 }
 
 pub fn build_bash_command(

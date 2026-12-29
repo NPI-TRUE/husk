@@ -52,6 +52,9 @@ pub enum Command {
     /// Open an interactive bash shell inside the project's sandbox VM
     Bash(BashArgs),
 
+    /// Pick any existing sandbox from a list, whatever its directory, to enter or remove it
+    Open,
+
     /// Remove all sandboxes associated with the current directory (or a single agent with `--agent`)
     Rm {
         /// Remove only the sandbox for a specific agent instead of all project sandboxes
