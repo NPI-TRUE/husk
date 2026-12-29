@@ -7,6 +7,7 @@ use husk::cli::{AuthCommand, Cli, Command};
 use husk::config::store::{AppPaths, list_projects, prune_missing_projects};
 use husk::inspect::binary::inspect_binary;
 use husk::sbx::client::{CommandExit, SbxClient};
+use husk::sbx::open::open_sandbox_picker;
 use husk::sbx::runner::{
     init_or_edit_config, open_project_bash, remove_current_sandbox, run_sandbox, show_status,
 };
@@ -35,6 +36,7 @@ fn run() -> Result<()> {
             init_or_edit_config(&paths, scope.global, None)
         }
         Some(Command::Bash(args)) => open_project_bash(&paths, &args),
+        Some(Command::Open) => open_sandbox_picker(&paths),
         Some(Command::Status { agent }) => show_status(&paths, None, agent),
         Some(Command::Rm {
             agent,
