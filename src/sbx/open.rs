@@ -23,6 +23,7 @@ use crate::sbx::runner::{
 pub enum PickerMode {
     Normal,
     Search,
+    ConfirmStop { sandbox_name: String },
     ConfirmDelete { sandbox_name: String },
 }
 
@@ -30,6 +31,7 @@ pub enum PickerMode {
 pub enum PickerAction {
     Continue,
     Enter(String),
+    Stop(String),
     Delete(String),
     Quit,
 }
@@ -63,10 +65,11 @@ pub struct PickerState {
 
 impl PickerState {
     pub fn new(
-        sandboxes: Vec<SandboxListing>,
+        mut sandboxes: Vec<SandboxListing>,
         initial_selected: Option<&str>,
         fallback_cursor: usize,
     ) -> Self {
+        sort_sandboxes(&mut sandboxes);
         let (rows, widths) = build_sandbox_rows(&sandboxes);
         let labels = format_rows(&rows, widths);
         let visible: Vec<usize> = (0..sandboxes.len()).collect();
@@ -113,6 +116,18 @@ impl PickerState {
         }
 
         match &self.mode {
+            PickerMode::ConfirmStop { sandbox_name } => match key.code {
+                KeyCode::Char('y' | 'Y') => {
+                    let name = sandbox_name.clone();
+                    self.mode = PickerMode::Normal;
+                    PickerAction::Stop(name)
+                }
+                KeyCode::Char('n' | 'N') | KeyCode::Esc | KeyCode::Enter => {
+                    self.mode = PickerMode::Normal;
+                    PickerAction::Continue
+                }
+                _ => PickerAction::Continue,
+            },
             PickerMode::ConfirmDelete { sandbox_name } => match key.code {
                 KeyCode::Char('y' | 'Y') => {
                     let name = sandbox_name.clone();
@@ -178,6 +193,16 @@ impl PickerState {
                     Some(sbx) => PickerAction::Enter(sbx.name.clone()),
                     None => PickerAction::Continue,
                 },
+                KeyCode::Char('s') => {
+                    if let Some(sbx) = self.selected_sandbox()
+                        && sbx.status != "stopped"
+                    {
+                        self.mode = PickerMode::ConfirmStop {
+                            sandbox_name: sbx.name.clone(),
+                        };
+                    }
+                    PickerAction::Continue
+                }
                 KeyCode::Char('d') => {
                     if let Some(sbx) = self.selected_sandbox() {
                         self.mode = PickerMode::ConfirmDelete {
@@ -312,6 +337,11 @@ pub fn open_sandbox_picker(paths: &AppPaths) -> Result<()> {
         let mut state = PickerState::new(sandboxes, initial_selected.as_deref(), fallback_cursor);
         match run_picker(&mut state)? {
             PickerAction::Enter(name) => return enter_sandbox(paths, &client, &name),
+            PickerAction::Stop(name) => {
+                fallback_cursor = state.cursor();
+                client.stop_sandbox(&name)?;
+                println!("Stopped sandbox '{name}'.");
+            }
             PickerAction::Delete(name) => {
                 fallback_cursor = state.cursor();
                 remove_single_sandbox(paths, &client, &name)?;
@@ -362,7 +392,7 @@ fn draw_picker<W: Write>(out: &mut W, state: &PickerState, prev_lines: u16) -> R
 
     let header = match state.mode() {
         PickerMode::Search => format!("Sandboxes: /{}", state.query()),
-        PickerMode::Normal | PickerMode::ConfirmDelete { .. } => {
+        PickerMode::Normal | PickerMode::ConfirmStop { .. } | PickerMode::ConfirmDelete { .. } => {
             if state.query().is_empty() {
                 "Sandboxes:".to_string()
             } else {
@@ -399,6 +429,23 @@ fn draw_picker<W: Write>(out: &mut W, state: &PickerState, prev_lines: u16) -> R
     }
 
     match state.mode() {
+        PickerMode::ConfirmStop { sandbox_name } => {
+            let display = state
+                .sandboxes
+                .iter()
+                .position(|s| s.name == *sandbox_name)
+                .map(|idx| format!("{} ({})", state.rows[idx].folder, state.rows[idx].harness))
+                .unwrap_or_else(|| sandbox_name.clone());
+            let prompt = format!("Stop '{display}'? [y/N]");
+            queue!(
+                out,
+                SetForegroundColor(Color::Yellow),
+                SetAttribute(Attribute::Bold),
+                Print(truncate_line(&prompt, max_width)),
+                ResetColor,
+                Print("\r\n"),
+            )?;
+        }
         PickerMode::ConfirmDelete { sandbox_name } => {
             let display = state
                 .sandboxes
@@ -428,9 +475,9 @@ fn draw_picker<W: Write>(out: &mut W, state: &PickerState, prev_lines: u16) -> R
         }
         PickerMode::Normal => {
             let help = if state.query().is_empty() {
-                "j/k or ↑↓ move · enter open · d delete · / search · q quit"
+                "j/k or ↑↓ move · enter open · s stop · d delete · / search · q quit"
             } else {
-                "j/k or ↑↓ move · enter open · d delete · / search · esc clear filter · q quit"
+                "j/k or ↑↓ move · enter open · s stop · d delete · / search · esc clear filter · q quit"
             };
             queue!(
                 out,
@@ -642,6 +689,10 @@ fn format_rows(rows: &[SandboxRow], widths: ColumnWidths) -> Vec<String> {
             )
         })
         .collect()
+}
+
+pub fn sort_sandboxes(sandboxes: &mut [SandboxListing]) {
+    sandboxes.sort_by_key(|s| s.status != "running");
 }
 
 pub fn format_sandbox_labels(sandboxes: &[SandboxListing]) -> Vec<String> {

@@ -260,6 +260,12 @@ impl SbxClient {
         Ok(())
     }
 
+    pub fn stop_sandbox(&self, name: &str) -> Result<()> {
+        let cmd = build_stop_command(name);
+        self.run_capture(&cmd)?;
+        Ok(())
+    }
+
     pub fn list_sandbox_names(&self) -> Result<BTreeSet<String>> {
         let output = self.run_capture(&SbxCommand::new(["ls", "--quiet"]))?;
         let names = output
@@ -395,6 +401,10 @@ pub fn build_mcp_remove_command(sbx_name: &str) -> SbxCommand {
 
 pub fn build_remove_command(sandbox_name: &str) -> SbxCommand {
     SbxCommand::new(["rm", "--force", sandbox_name])
+}
+
+pub fn build_stop_command(sandbox_name: &str) -> SbxCommand {
+    SbxCommand::new(["stop", sandbox_name])
 }
 
 pub fn build_enter_command(sandbox_name: &str) -> SbxCommand {

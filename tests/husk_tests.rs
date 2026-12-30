@@ -32,7 +32,7 @@ use husk::kit::builder::{
 };
 use husk::sbx::client::{
     build_attach_command, build_bash_command, build_create_command, build_mcp_add_command,
-    build_network_policy_commands, build_remove_command, parse_sandbox_listing,
+    build_network_policy_commands, build_remove_command, build_stop_command, parse_sandbox_listing,
 };
 use husk::sbx::open::{
     PickerAction, PickerMode, PickerState, format_sandbox_labels, husk_run_args,
@@ -1816,49 +1816,85 @@ fn open_picker_preselects_last_sandbox_navigates_with_jk_and_confirms_delete() -
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     let sandboxes = parse_sandbox_listing(
         r#"[
-          {"name": "alpha", "agent": "claude", "status": "running", "workspaces": ["/work/alpha"]},
-          {"name": "beta", "agent": "codex", "status": "stopped", "workspaces": ["/work/beta"]},
+          {"name": "alpha", "agent": "claude", "status": "stopped", "workspaces": ["/work/alpha"]},
+          {"name": "beta", "agent": "codex", "status": "running", "workspaces": ["/work/beta"]},
           {"name": "gamma", "agent": "shell", "status": "running", "workspaces": ["/work/gamma"]}
         ]"#,
     )?;
 
+    // Running sandboxes are sorted before stopped ones: [beta, gamma, alpha].
     // Starts in Normal mode (not search) with last opened sandbox selected.
-    let mut state = PickerState::new(sandboxes.clone(), Some("beta"), 0);
+    let mut state = PickerState::new(sandboxes.clone(), Some("gamma"), 0);
     assert_eq!(state.mode(), &PickerMode::Normal);
     assert_eq!(
         state.selected_sandbox().map(|s| s.name.as_str()),
-        Some("beta")
+        Some("gamma")
     );
 
-    // j moves down, clamping at the bottom; k moves up, clamping at the top.
+    // j moves down to stopped sandbox alpha, clamping at the bottom; k moves up to beta.
     assert_eq!(
         state.handle_key(key(KeyCode::Char('j'))),
-        PickerAction::Continue
-    );
-    assert_eq!(
-        state.selected_sandbox().map(|s| s.name.as_str()),
-        Some("gamma")
-    );
-    assert_eq!(
-        state.handle_key(key(KeyCode::Char('j'))),
-        PickerAction::Continue
-    );
-    assert_eq!(
-        state.selected_sandbox().map(|s| s.name.as_str()),
-        Some("gamma")
-    );
-    assert_eq!(
-        state.handle_key(key(KeyCode::Char('k'))),
-        PickerAction::Continue
-    );
-    assert_eq!(
-        state.handle_key(key(KeyCode::Char('k'))),
         PickerAction::Continue
     );
     assert_eq!(
         state.selected_sandbox().map(|s| s.name.as_str()),
         Some("alpha")
     );
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('j'))),
+        PickerAction::Continue
+    );
+    assert_eq!(
+        state.selected_sandbox().map(|s| s.name.as_str()),
+        Some("alpha")
+    );
+    // s on an already-stopped sandbox does not prompt to stop.
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('s'))),
+        PickerAction::Continue
+    );
+    assert_eq!(state.mode(), &PickerMode::Normal);
+
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('k'))),
+        PickerAction::Continue
+    );
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('k'))),
+        PickerAction::Continue
+    );
+    assert_eq!(
+        state.selected_sandbox().map(|s| s.name.as_str()),
+        Some("beta")
+    );
+
+    // s on a running sandbox asks for confirmation; n cancels, y confirms stop.
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('s'))),
+        PickerAction::Continue
+    );
+    assert_eq!(
+        state.mode(),
+        &PickerMode::ConfirmStop {
+            sandbox_name: "beta".to_string()
+        }
+    );
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('n'))),
+        PickerAction::Continue
+    );
+    assert_eq!(state.mode(), &PickerMode::Normal);
+
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('s'))),
+        PickerAction::Continue
+    );
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('y'))),
+        PickerAction::Stop("beta".to_string())
+    );
+    assert_eq!(state.mode(), &PickerMode::Normal);
+    assert_eq!(build_stop_command("beta").args, vec!["stop", "beta"]);
 
     // d asks for confirmation; n/Esc/Enter cancels, y confirms delete.
     assert_eq!(
@@ -1868,7 +1904,7 @@ fn open_picker_preselects_last_sandbox_navigates_with_jk_and_confirms_delete() -
     assert_eq!(
         state.mode(),
         &PickerMode::ConfirmDelete {
-            sandbox_name: "alpha".to_string()
+            sandbox_name: "beta".to_string()
         }
     );
     assert_eq!(
@@ -1893,7 +1929,7 @@ fn open_picker_preselects_last_sandbox_navigates_with_jk_and_confirms_delete() -
     );
     assert_eq!(
         state.handle_key(key(KeyCode::Char('y'))),
-        PickerAction::Delete("alpha".to_string())
+        PickerAction::Delete("beta".to_string())
     );
     assert_eq!(state.mode(), &PickerMode::Normal);
 
@@ -1904,7 +1940,7 @@ fn open_picker_preselects_last_sandbox_navigates_with_jk_and_confirms_delete() -
     );
     assert_eq!(
         state.handle_key(key(KeyCode::Enter)),
-        PickerAction::Enter("beta".to_string())
+        PickerAction::Enter("gamma".to_string())
     );
 
     // Search is opt-in with `/`, and Esc clears filter before quitting.
@@ -1914,17 +1950,17 @@ fn open_picker_preselects_last_sandbox_navigates_with_jk_and_confirms_delete() -
     );
     assert_eq!(state.mode(), &PickerMode::Search);
     assert_eq!(
-        state.handle_key(key(KeyCode::Char('g'))),
+        state.handle_key(key(KeyCode::Char('a'))),
         PickerAction::Continue
     );
     assert_eq!(
-        state.handle_key(key(KeyCode::Char('a'))),
+        state.handle_key(key(KeyCode::Char('l'))),
         PickerAction::Continue
     );
     assert_eq!(state.visible_count(), 1);
     assert_eq!(
         state.selected_sandbox().map(|s| s.name.as_str()),
-        Some("gamma")
+        Some("alpha")
     );
     assert_eq!(
         state.handle_key(key(KeyCode::Enter)),
@@ -1935,15 +1971,15 @@ fn open_picker_preselects_last_sandbox_navigates_with_jk_and_confirms_delete() -
     assert_eq!(state.visible_count(), 3);
     assert_eq!(
         state.selected_sandbox().map(|s| s.name.as_str()),
-        Some("gamma")
+        Some("alpha")
     );
     assert_eq!(state.handle_key(key(KeyCode::Esc)), PickerAction::Quit);
 
-    // Falls back to index 0 when the last opened sandbox no longer exists.
+    // Falls back to index 0 (first running sandbox) when the last opened sandbox no longer exists.
     let fallback = PickerState::new(sandboxes, Some("missing"), 0);
     assert_eq!(
         fallback.selected_sandbox().map(|s| s.name.as_str()),
-        Some("alpha")
+        Some("beta")
     );
     Ok(())
 }
