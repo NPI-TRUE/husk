@@ -30,10 +30,11 @@ use husk::kit::builder::{
     stage_host_skills_from_items,
 };
 use husk::sbx::client::{
-    build_attach_command, build_bash_command, build_create_command, build_mcp_add_command,
-    build_network_policy_commands, build_remove_command, parse_sandbox_listing,
+    build_attach_command, build_bash_command, build_create_command, build_enter_command,
+    build_mcp_add_command, build_network_policy_commands, build_remove_command,
+    parse_sandbox_listing,
 };
-use husk::sbx::open::{format_sandbox_labels, husk_run_args};
+use husk::sbx::open::{format_sandbox_labels, husk_run_args, sandbox_actions};
 use husk::sbx::runner::{
     DriftStatus, McpSyncAction, collect_project_sandbox_candidates, evaluate_drift,
     persist_last_used_agent, plan_mcp_sync, resolve_existing_project_sandboxes,
@@ -1776,4 +1777,29 @@ fn open_targets_the_project_and_agent_of_husk_sandboxes() -> Result<()> {
     let name = derive_sandbox_name(&Agent::Antigravity, &project_dir);
     assert!(husk_run_args(&paths, &name)?.is_none());
     Ok(())
+}
+
+#[test]
+fn open_offers_resume_only_for_claude() {
+    assert_eq!(
+        sandbox_actions("claude"),
+        [
+            "Resume a conversation",
+            "Start a new conversation",
+            "Remove",
+            "Back to list"
+        ]
+    );
+    for agent in ["codex", "shell", ""] {
+        assert_eq!(sandbox_actions(agent), ["Enter", "Remove", "Back to list"]);
+    }
+
+    assert_eq!(
+        build_enter_command("demo", &["--resume".to_string()]).args,
+        ["run", "--name", "demo", "--", "--resume"]
+    );
+    assert_eq!(
+        build_enter_command("demo", &[]).args,
+        ["run", "--name", "demo"]
+    );
 }

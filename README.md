@@ -27,7 +27,7 @@ From any project directory:
 | `husk edit` | Re-opens the setup wizard pre-filled with existing values |
 | `husk status` | Shows effective config, configured agents, sandbox state, and config drift |
 | `husk bash [agent]` | Opens an interactive bash shell inside the project's sandbox VM (`--agent`, `--user`, `-- <args>`) |
-| `husk open` | Lists every existing sandbox from any directory, and lets you pick one to enter or remove |
+| `husk open` | Lists every existing sandbox from any directory, and lets you pick one to enter or remove (for Claude, also to resume a past conversation) |
 | `husk ls` | Lists all saved per-directory configurations |
 | `husk rm` | Removes all sandboxes for the current directory (`--agent <agent>` for a single one, `--config` to also remove saved config) |
 | `husk recreate [agent]` | Destroys and recreates the sandbox from scratch |
