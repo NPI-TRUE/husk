@@ -28,6 +28,7 @@ use crate::sbx::client::{
     SbxClient, SbxCommand, build_attach_command, build_bash_command, build_create_command,
     build_mcp_add_command, build_network_policy_commands, plan_policy_changes,
 };
+use crate::sbx::title::{TabTitleGuard, format_bash_tab_title, format_tab_title};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriftStatus {
@@ -262,6 +263,15 @@ pub fn run_sandbox(paths: &AppPaths, args: &RunArgs, force_recreate: bool) -> Re
         }
         return Ok(());
     }
+
+    let _title_guard = if !args.detach {
+        Some(TabTitleGuard::start_static(format_tab_title(
+            &effective.agent,
+            &effective.project_path,
+        )))
+    } else {
+        None
+    };
 
     let client = SbxClient::new();
     let synced_mcp_names = if effective.sync.mcp {
@@ -1017,6 +1027,14 @@ pub fn open_project_bash(paths: &AppPaths, args: &BashArgs) -> Result<()> {
     if allocate_tty && args.bash_args.is_empty() {
         eprintln!("Opening bash in sandbox '{sandbox_name}'...");
     }
+
+    let _title_guard = if allocate_tty {
+        Some(TabTitleGuard::start_static(format_bash_tab_title(
+            &project_dir,
+        )))
+    } else {
+        None
+    };
 
     let cmd = build_bash_command(
         &sandbox_name,
