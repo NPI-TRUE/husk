@@ -9,7 +9,7 @@ use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetFor
 use crossterm::terminal::{self, Clear, ClearType, disable_raw_mode, enable_raw_mode};
 
 use crate::cli::RunArgs;
-use crate::config::schema::Agent;
+use crate::config::schema::{Agent, BUILTIN_AGENTS};
 use crate::config::store::{
     AppPaths, load_global, load_last_sandbox, load_project, load_sandbox_state, save_last_sandbox,
 };
@@ -35,8 +35,25 @@ pub enum PickerAction {
 }
 
 #[derive(Debug, Clone)]
+struct SandboxRow {
+    harness: String,
+    folder: String,
+    status: String,
+    path: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ColumnWidths {
+    harness: usize,
+    folder: usize,
+    status: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct PickerState {
     sandboxes: Vec<SandboxListing>,
+    rows: Vec<SandboxRow>,
+    widths: ColumnWidths,
     labels: Vec<String>,
     visible: Vec<usize>,
     cursor: usize,
@@ -50,13 +67,16 @@ impl PickerState {
         initial_selected: Option<&str>,
         fallback_cursor: usize,
     ) -> Self {
-        let labels = format_sandbox_labels(&sandboxes);
+        let (rows, widths) = build_sandbox_rows(&sandboxes);
+        let labels = format_rows(&rows, widths);
         let visible: Vec<usize> = (0..sandboxes.len()).collect();
         let cursor = initial_selected
             .and_then(|name| sandboxes.iter().position(|s| s.name == name))
             .unwrap_or_else(|| fallback_cursor.min(sandboxes.len().saturating_sub(1)));
         Self {
             sandboxes,
+            rows,
+            widths,
             labels,
             visible,
             cursor,
@@ -201,7 +221,14 @@ impl PickerState {
             .labels
             .iter()
             .enumerate()
-            .filter(|(_, label)| needle.is_empty() || label.to_ascii_lowercase().contains(&needle))
+            .filter(|(idx, label)| {
+                needle.is_empty()
+                    || label.to_ascii_lowercase().contains(&needle)
+                    || self.sandboxes[*idx]
+                        .name
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+            })
             .map(|(idx, _)| idx)
             .collect();
 
@@ -366,28 +393,20 @@ fn draw_picker<W: Write>(out: &mut W, state: &PickerState, prev_lines: u16) -> R
         for (offset, &idx) in state.visible[start..end].iter().enumerate() {
             let row_pos = start + offset;
             let is_selected = row_pos == state.cursor;
-            let prefix = if is_selected { "> " } else { "  " };
-            let line = truncate_line(&format!("{prefix}{}", state.labels[idx]), max_width);
-            if is_selected {
-                queue!(
-                    out,
-                    SetForegroundColor(Color::Cyan),
-                    SetAttribute(Attribute::Bold),
-                    Print(line),
-                    ResetColor,
-                    Print("\r\n"),
-                )?;
-            } else {
-                queue!(out, Print(line), Print("\r\n"))?;
-            }
+            draw_sandbox_row(out, &state.rows[idx], state.widths, is_selected, max_width)?;
             lines += 1;
         }
     }
 
     match state.mode() {
         PickerMode::ConfirmDelete { sandbox_name } => {
-            let prompt =
-                format!("Remove '{sandbox_name}' and everything stored only inside it? [y/N]");
+            let display = state
+                .sandboxes
+                .iter()
+                .position(|s| s.name == *sandbox_name)
+                .map(|idx| format!("{} ({})", state.rows[idx].folder, state.rows[idx].harness))
+                .unwrap_or_else(|| sandbox_name.clone());
+            let prompt = format!("Remove '{display}' and everything stored only inside it? [y/N]");
             queue!(
                 out,
                 SetForegroundColor(Color::Yellow),
@@ -428,6 +447,85 @@ fn draw_picker<W: Write>(out: &mut W, state: &PickerState, prev_lines: u16) -> R
     Ok(lines)
 }
 
+fn draw_sandbox_row<W: Write>(
+    out: &mut W,
+    row: &SandboxRow,
+    widths: ColumnWidths,
+    is_selected: bool,
+    max_width: usize,
+) -> Result<()> {
+    let pointer = if is_selected { "❯ " } else { "  " };
+    let (status_dot, status_color) = match row.status.as_str() {
+        "running" => ("● ", Color::Green),
+        "stopped" => ("○ ", Color::DarkGrey),
+        _ => ("• ", Color::Yellow),
+    };
+
+    let harness_col = format!("{:<width$}", row.harness, width = widths.harness);
+    let folder_col = format!("{:<width$}", row.folder, width = widths.folder);
+    let status_col = format!("{status_dot}{:<width$}", row.status, width = widths.status);
+
+    let segments: [(&str, Option<Color>, bool); 8] = [
+        (pointer, Some(Color::Cyan), is_selected),
+        (
+            &folder_col,
+            if is_selected {
+                Some(Color::White)
+            } else {
+                None
+            },
+            true,
+        ),
+        ("  ", None, false),
+        (
+            &harness_col,
+            Some(if is_selected {
+                Color::Cyan
+            } else {
+                Color::Magenta
+            }),
+            is_selected,
+        ),
+        ("  ", None, false),
+        (&status_col, Some(status_color), is_selected),
+        ("  ", None, false),
+        (
+            &row.path,
+            Some(if is_selected {
+                Color::Cyan
+            } else {
+                Color::DarkGrey
+            }),
+            false,
+        ),
+    ];
+
+    let mut remaining = max_width;
+    for (text, color, bold) in segments {
+        if remaining == 0 {
+            break;
+        }
+        let char_len = text.chars().count();
+        let slice = if char_len <= remaining {
+            remaining -= char_len;
+            text.to_string()
+        } else {
+            let truncated = truncate_line(text, remaining);
+            remaining = 0;
+            truncated
+        };
+        if let Some(fg) = color {
+            queue!(out, SetForegroundColor(fg))?;
+        }
+        if bold {
+            queue!(out, SetAttribute(Attribute::Bold))?;
+        }
+        queue!(out, Print(slice), ResetColor)?;
+    }
+    queue!(out, Print("\r\n"))?;
+    Ok(())
+}
+
 fn truncate_line(text: &str, max_width: usize) -> String {
     if text.chars().count() <= max_width {
         text.to_string()
@@ -440,30 +538,115 @@ fn truncate_line(text: &str, max_width: usize) -> String {
     }
 }
 
-pub fn format_sandbox_labels(sandboxes: &[SandboxListing]) -> Vec<String> {
-    let width = |field: fn(&SandboxListing) -> &str| {
-        sandboxes
-            .iter()
-            .map(|s| field(s).chars().count())
-            .max()
-            .unwrap_or(0)
-    };
-    let name_width = width(|s| &s.name);
-    let agent_width = width(|s| &s.agent);
-    let status_width = width(|s| &s.status);
+fn strip_short_hash(name: &str) -> &str {
+    match name.rsplit_once('-') {
+        Some((prefix, suffix))
+            if !prefix.is_empty()
+                && suffix.len() == 6
+                && suffix.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            prefix
+        }
+        _ => name,
+    }
+}
 
-    sandboxes
+fn split_display_name(sandbox: &SandboxListing) -> (String, String) {
+    if let Some(rest) = sandbox.name.strip_prefix("husk-") {
+        let without_hash = strip_short_hash(rest);
+        for agent in BUILTIN_AGENTS {
+            let slug = agent.as_str();
+            if let Some(folder) = without_hash.strip_prefix(&format!("{slug}-"))
+                && !folder.is_empty()
+            {
+                return (slug.to_string(), folder.to_string());
+            }
+        }
+        if !sandbox.agent.is_empty()
+            && let Some(folder) = without_hash.strip_prefix(&format!("{}-", sandbox.agent))
+            && !folder.is_empty()
+        {
+            return (sandbox.agent.clone(), folder.to_string());
+        }
+        let harness = if sandbox.agent.is_empty() {
+            "-".to_string()
+        } else {
+            sandbox.agent.clone()
+        };
+        return (harness, without_hash.to_string());
+    }
+
+    let harness = if sandbox.agent.is_empty() {
+        "-".to_string()
+    } else {
+        sandbox.agent.clone()
+    };
+    (harness, sandbox.name.clone())
+}
+
+fn shorten_home_path(path: &str) -> String {
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = home.to_string_lossy();
+        if !home.is_empty() && home != "/" {
+            if path == home {
+                return "~".to_string();
+            }
+            if let Some(rest) = path.strip_prefix(&format!("{home}/")) {
+                return format!("~/{rest}");
+            }
+        }
+    }
+    path.to_string()
+}
+
+fn build_sandbox_rows(sandboxes: &[SandboxListing]) -> (Vec<SandboxRow>, ColumnWidths) {
+    let rows: Vec<SandboxRow> = sandboxes
         .iter()
         .map(|s| {
+            let (harness, folder) = split_display_name(s);
+            let path = s
+                .project_dir()
+                .map(shorten_home_path)
+                .unwrap_or_else(|| "-".to_string());
+            SandboxRow {
+                harness,
+                folder,
+                status: s.status.clone(),
+                path,
+            }
+        })
+        .collect();
+
+    let max_width =
+        |f: fn(&SandboxRow) -> &str| rows.iter().map(|r| f(r).chars().count()).max().unwrap_or(0);
+    let widths = ColumnWidths {
+        harness: max_width(|r| &r.harness),
+        folder: max_width(|r| &r.folder),
+        status: max_width(|r| &r.status),
+    };
+    (rows, widths)
+}
+
+fn format_rows(rows: &[SandboxRow], widths: ColumnWidths) -> Vec<String> {
+    rows.iter()
+        .map(|r| {
             format!(
-                "{:name_width$}  {:agent_width$}  {:status_width$}  {}",
-                s.name,
-                s.agent,
-                s.status,
-                s.project_dir().unwrap_or("-")
+                "{:<folder_width$}  {:<harness_width$}  {:<status_width$}  {}",
+                r.folder,
+                r.harness,
+                r.status,
+                r.path,
+                folder_width = widths.folder,
+                harness_width = widths.harness,
+                status_width = widths.status,
             )
         })
         .collect()
+}
+
+pub fn format_sandbox_labels(sandboxes: &[SandboxListing]) -> Vec<String> {
+    let (rows, widths) = build_sandbox_rows(sandboxes);
+    format_rows(&rows, widths)
 }
 
 /// Sandboxes created by husk go through the usual run flow (drift checks, git identity, network

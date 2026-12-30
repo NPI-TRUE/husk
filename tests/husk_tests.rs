@@ -1717,14 +1717,17 @@ fn open_lists_sandboxes_from_sbx_json() -> Result<()> {
         r#"[
           {"name": "husk-claude-demo-123456", "id": "1", "agent": "claude", "status": "running",
            "workspaces": ["/work/demo", "/cache/skills:/home/agent/.claude/skills:ro"]},
+          {"name": "husk-antigravity-my-app-abcdef", "id": "2", "agent": "shell", "status": "running",
+           "workspaces": ["/work/my-app"]},
           {"name": "other", "agent": "shell", "status": "stopped"}
         ]"#,
     )?;
     assert_eq!(
         format_sandbox_labels(&sandboxes),
         [
-            "husk-claude-demo-123456  claude  running  /work/demo",
-            "other                    shell   stopped  -",
+            "demo    claude       running  /work/demo",
+            "my-app  antigravity  running  /work/my-app",
+            "other   shell        stopped  -",
         ]
     );
     assert!(parse_sandbox_listing("[]")?.is_empty());
