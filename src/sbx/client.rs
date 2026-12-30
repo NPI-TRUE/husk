@@ -397,8 +397,17 @@ pub fn build_remove_command(sandbox_name: &str) -> SbxCommand {
     SbxCommand::new(["rm", "--force", sandbox_name])
 }
 
-pub fn build_enter_command(sandbox_name: &str) -> SbxCommand {
-    SbxCommand::new(["run", "--name", sandbox_name])
+pub fn build_enter_command(sandbox_name: &str, agent_args: &[String]) -> SbxCommand {
+    let mut args = vec![
+        "run".to_string(),
+        "--name".to_string(),
+        sandbox_name.to_string(),
+    ];
+    if !agent_args.is_empty() {
+        args.push("--".to_string());
+        args.extend(agent_args.iter().cloned());
+    }
+    SbxCommand { args }
 }
 
 pub fn build_bash_command(

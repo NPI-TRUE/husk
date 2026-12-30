@@ -14,6 +14,8 @@ use crate::sbx::runner::{
 };
 
 const ENTER: &str = "Enter";
+const RESUME: &str = "Resume a conversation";
+const START_NEW: &str = "Start a new conversation";
 const REMOVE: &str = "Remove";
 const BACK: &str = "Back to list";
 
@@ -48,11 +50,14 @@ pub fn open_sandbox_picker(paths: &AppPaths) -> Result<()> {
 
         let action = Select::new(
             &format!("What would you like to do with '{}'?", sandbox.name),
-            vec![ENTER, REMOVE, BACK],
+            sandbox_actions(&sandbox.agent),
         )
         .prompt_skippable()?;
         match action {
-            Some(ENTER) => return enter_sandbox(paths, &client, &sandbox.name),
+            Some(ENTER | START_NEW) => return enter_sandbox(paths, &client, &sandbox.name, &[]),
+            Some(RESUME) => {
+                return enter_sandbox(paths, &client, &sandbox.name, &["--resume".to_string()]);
+            }
             Some(REMOVE) => {
                 let confirmed = Confirm::new(&format!(
                     "Remove '{}' and everything stored only inside it?",
@@ -66,6 +71,15 @@ pub fn open_sandbox_picker(paths: &AppPaths) -> Result<()> {
             }
             _ => {}
         }
+    }
+}
+
+/// Only Claude is known to accept `--resume`, so other agents get a plain "Enter".
+pub fn sandbox_actions(agent: &str) -> Vec<&'static str> {
+    if agent == Agent::Claude.as_str() {
+        vec![RESUME, START_NEW, REMOVE, BACK]
+    } else {
+        vec![ENTER, REMOVE, BACK]
     }
 }
 
@@ -97,10 +111,21 @@ pub fn format_sandbox_labels(sandboxes: &[SandboxListing]) -> Vec<String> {
 
 /// Sandboxes created by husk go through the usual run flow (drift checks, git identity, network
 /// rules). Anything else is attached to directly.
-fn enter_sandbox(paths: &AppPaths, client: &SbxClient, name: &str) -> Result<()> {
+fn enter_sandbox(
+    paths: &AppPaths,
+    client: &SbxClient,
+    name: &str,
+    agent_args: &[String],
+) -> Result<()> {
     match husk_run_args(paths, name)? {
-        Some(args) => run_sandbox(paths, &args, false),
-        None => client.run_interactive(&build_enter_command(name)),
+        Some(args) => {
+            let args = RunArgs {
+                agent_args: agent_args.to_vec(),
+                ..args
+            };
+            run_sandbox(paths, &args, false)
+        }
+        None => client.run_interactive(&build_enter_command(name, agent_args)),
     }
 }
 
