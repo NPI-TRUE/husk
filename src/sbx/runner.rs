@@ -13,9 +13,10 @@ use crate::config::schema::{
     effective_project_agents, match_derived_project_sandbox,
 };
 use crate::config::store::{
-    AppPaths, canonicalize_project_dir, delete_project, delete_sandbox_state, global_exists,
-    list_project_sandbox_states, load_global, load_mcp_registry, load_project, load_sandbox_state,
-    save_global, save_mcp_registry, save_project, save_sandbox_state,
+    AppPaths, canonicalize_project_dir, clear_last_sandbox_if_matches, delete_project,
+    delete_sandbox_state, global_exists, list_project_sandbox_states, load_global,
+    load_mcp_registry, load_project, load_sandbox_state, save_global, save_last_sandbox,
+    save_mcp_registry, save_project, save_sandbox_state,
 };
 use crate::config::wizard::{run_global_wizard, run_project_wizard};
 use crate::inspect::git::resolve_git_identity;
@@ -441,6 +442,7 @@ pub fn run_sandbox(paths: &AppPaths, args: &RunArgs, force_recreate: bool) -> Re
         &effective.agent,
         args.requested_agent().is_some(),
     )?;
+    save_last_sandbox(paths, &effective.sandbox_name)?;
 
     if args.detach {
         println!("{}", effective.sandbox_name);
@@ -452,8 +454,10 @@ pub fn run_sandbox(paths: &AppPaths, args: &RunArgs, force_recreate: bool) -> Re
     if effective.rm_after_exit && antigravity_host_mode {
         let _ = client.remove_sandbox(&effective.sandbox_name);
         let _ = delete_sandbox_state(paths, &effective.sandbox_name);
+        let _ = clear_last_sandbox_if_matches(paths, &effective.sandbox_name);
     } else if effective.rm_after_exit {
         let _ = delete_sandbox_state(paths, &effective.sandbox_name);
+        let _ = clear_last_sandbox_if_matches(paths, &effective.sandbox_name);
     }
 
     attach_res
@@ -1036,6 +1040,8 @@ pub fn open_project_bash(paths: &AppPaths, args: &BashArgs) -> Result<()> {
         None
     };
 
+    let _ = save_last_sandbox(paths, &sandbox_name);
+
     let cmd = build_bash_command(
         &sandbox_name,
         &project_dir,
@@ -1086,11 +1092,13 @@ pub fn remove_current_sandbox(
                 client.remove_sandbox(&candidate.sandbox_name)?;
                 println!("Removed sandbox '{}'.", candidate.sandbox_name);
                 delete_sandbox_state(paths, &candidate.sandbox_name)?;
+                clear_last_sandbox_if_matches(paths, &candidate.sandbox_name)?;
             }
         }
 
         for state in &tracked_states {
             delete_sandbox_state(paths, &state.sandbox_name)?;
+            clear_last_sandbox_if_matches(paths, &state.sandbox_name)?;
         }
     }
 
@@ -1116,6 +1124,7 @@ pub(crate) fn remove_single_sandbox(
         println!("Sandbox '{sandbox_name}' does not exist.");
     }
     delete_sandbox_state(paths, sandbox_name)?;
+    clear_last_sandbox_if_matches(paths, sandbox_name)?;
     Ok(())
 }
 

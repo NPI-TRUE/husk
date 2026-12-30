@@ -15,8 +15,9 @@ use husk::config::schema::{
     derive_sandbox_name, effective_project_agents, match_derived_project_sandbox,
 };
 use husk::config::store::{
-    AppPaths, list_project_sandbox_states, list_projects, load_global, load_project,
-    prune_missing_projects, save_global, save_mcp_registry, save_project, save_sandbox_state,
+    AppPaths, clear_last_sandbox_if_matches, list_project_sandbox_states, list_projects,
+    load_global, load_last_sandbox, load_project, prune_missing_projects, save_global,
+    save_last_sandbox, save_mcp_registry, save_project, save_sandbox_state,
 };
 use husk::inspect::binary::{BinaryKind, inspect_binary, inspect_resolved_path};
 use husk::inspect::git::GitIdentity;
@@ -33,7 +34,9 @@ use husk::sbx::client::{
     build_attach_command, build_bash_command, build_create_command, build_mcp_add_command,
     build_network_policy_commands, build_remove_command, parse_sandbox_listing,
 };
-use husk::sbx::open::{format_sandbox_labels, husk_run_args};
+use husk::sbx::open::{
+    PickerAction, PickerMode, PickerState, format_sandbox_labels, husk_run_args,
+};
 use husk::sbx::runner::{
     DriftStatus, McpSyncAction, collect_project_sandbox_candidates, evaluate_drift,
     persist_last_used_agent, plan_mcp_sync, resolve_existing_project_sandboxes,
@@ -1775,5 +1778,169 @@ fn open_targets_the_project_and_agent_of_husk_sandboxes() -> Result<()> {
     fs::remove_dir_all(&project_dir)?;
     let name = derive_sandbox_name(&Agent::Antigravity, &project_dir);
     assert!(husk_run_args(&paths, &name)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn persists_and_clears_last_opened_sandbox() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let paths = AppPaths::from_roots(tmp.path().join("config"), tmp.path().join("cache"));
+
+    assert_eq!(load_last_sandbox(&paths)?, None);
+
+    save_last_sandbox(&paths, "husk-claude-alpha-111111")?;
+    assert_eq!(
+        load_last_sandbox(&paths)?,
+        Some("husk-claude-alpha-111111".to_string())
+    );
+
+    // Clearing a different name keeps the recorded sandbox intact.
+    clear_last_sandbox_if_matches(&paths, "other-sandbox")?;
+    assert_eq!(
+        load_last_sandbox(&paths)?,
+        Some("husk-claude-alpha-111111".to_string())
+    );
+
+    clear_last_sandbox_if_matches(&paths, "husk-claude-alpha-111111")?;
+    assert_eq!(load_last_sandbox(&paths)?, None);
+    Ok(())
+}
+
+#[test]
+fn open_picker_preselects_last_sandbox_navigates_with_jk_and_confirms_delete() -> Result<()> {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let sandboxes = parse_sandbox_listing(
+        r#"[
+          {"name": "alpha", "agent": "claude", "status": "running", "workspaces": ["/work/alpha"]},
+          {"name": "beta", "agent": "codex", "status": "stopped", "workspaces": ["/work/beta"]},
+          {"name": "gamma", "agent": "shell", "status": "running", "workspaces": ["/work/gamma"]}
+        ]"#,
+    )?;
+
+    // Starts in Normal mode (not search) with last opened sandbox selected.
+    let mut state = PickerState::new(sandboxes.clone(), Some("beta"), 0);
+    assert_eq!(state.mode(), &PickerMode::Normal);
+    assert_eq!(
+        state.selected_sandbox().map(|s| s.name.as_str()),
+        Some("beta")
+    );
+
+    // j moves down, clamping at the bottom; k moves up, clamping at the top.
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('j'))),
+        PickerAction::Continue
+    );
+    assert_eq!(
+        state.selected_sandbox().map(|s| s.name.as_str()),
+        Some("gamma")
+    );
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('j'))),
+        PickerAction::Continue
+    );
+    assert_eq!(
+        state.selected_sandbox().map(|s| s.name.as_str()),
+        Some("gamma")
+    );
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('k'))),
+        PickerAction::Continue
+    );
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('k'))),
+        PickerAction::Continue
+    );
+    assert_eq!(
+        state.selected_sandbox().map(|s| s.name.as_str()),
+        Some("alpha")
+    );
+
+    // d asks for confirmation; n/Esc/Enter cancels, y confirms delete.
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('d'))),
+        PickerAction::Continue
+    );
+    assert_eq!(
+        state.mode(),
+        &PickerMode::ConfirmDelete {
+            sandbox_name: "alpha".to_string()
+        }
+    );
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('n'))),
+        PickerAction::Continue
+    );
+    assert_eq!(state.mode(), &PickerMode::Normal);
+
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('d'))),
+        PickerAction::Continue
+    );
+    assert_eq!(
+        state.handle_key(key(KeyCode::Enter)),
+        PickerAction::Continue
+    );
+    assert_eq!(state.mode(), &PickerMode::Normal);
+
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('d'))),
+        PickerAction::Continue
+    );
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('y'))),
+        PickerAction::Delete("alpha".to_string())
+    );
+    assert_eq!(state.mode(), &PickerMode::Normal);
+
+    // Enter opens the selected sandbox directly.
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('j'))),
+        PickerAction::Continue
+    );
+    assert_eq!(
+        state.handle_key(key(KeyCode::Enter)),
+        PickerAction::Enter("beta".to_string())
+    );
+
+    // Search is opt-in with `/`, and Esc clears filter before quitting.
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('/'))),
+        PickerAction::Continue
+    );
+    assert_eq!(state.mode(), &PickerMode::Search);
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('g'))),
+        PickerAction::Continue
+    );
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('a'))),
+        PickerAction::Continue
+    );
+    assert_eq!(state.visible_count(), 1);
+    assert_eq!(
+        state.selected_sandbox().map(|s| s.name.as_str()),
+        Some("gamma")
+    );
+    assert_eq!(
+        state.handle_key(key(KeyCode::Enter)),
+        PickerAction::Continue
+    );
+    assert_eq!(state.mode(), &PickerMode::Normal);
+    assert_eq!(state.handle_key(key(KeyCode::Esc)), PickerAction::Continue);
+    assert_eq!(state.visible_count(), 3);
+    assert_eq!(
+        state.selected_sandbox().map(|s| s.name.as_str()),
+        Some("gamma")
+    );
+    assert_eq!(state.handle_key(key(KeyCode::Esc)), PickerAction::Quit);
+
+    // Falls back to index 0 when the last opened sandbox no longer exists.
+    let fallback = PickerState::new(sandboxes, Some("missing"), 0);
+    assert_eq!(
+        fallback.selected_sandbox().map(|s| s.name.as_str()),
+        Some("alpha")
+    );
     Ok(())
 }

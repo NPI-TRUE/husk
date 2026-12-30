@@ -81,6 +81,10 @@ impl AppPaths {
     pub fn mcp_registry_file(&self) -> PathBuf {
         self.state_dir().join("mcp-registry.json")
     }
+
+    pub fn last_sandbox_file(&self) -> PathBuf {
+        self.cache_dir.join("last-sandbox")
+    }
 }
 
 pub fn canonicalize_project_dir(dir: Option<&Path>) -> Result<PathBuf> {
@@ -277,5 +281,42 @@ pub fn save_mcp_registry(paths: &AppPaths, registry: &ManagedMcpRegistry) -> Res
     let serialized = serde_json::to_string_pretty(registry)?;
     fs::write(&file, serialized)
         .with_context(|| format!("failed to write MCP registry at {}", file.display()))?;
+    Ok(())
+}
+
+pub fn load_last_sandbox(paths: &AppPaths) -> Result<Option<String>> {
+    let file = paths.last_sandbox_file();
+    if !file.is_file() {
+        return Ok(None);
+    }
+    let content = fs::read_to_string(&file)
+        .with_context(|| format!("failed to read last sandbox at {}", file.display()))?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed.to_string()))
+    }
+}
+
+pub fn save_last_sandbox(paths: &AppPaths, sandbox_name: &str) -> Result<()> {
+    let file = paths.last_sandbox_file();
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create state directory {}", parent.display()))?;
+    }
+    fs::write(&file, format!("{sandbox_name}\n"))
+        .with_context(|| format!("failed to write last sandbox at {}", file.display()))?;
+    Ok(())
+}
+
+pub fn clear_last_sandbox_if_matches(paths: &AppPaths, sandbox_name: &str) -> Result<()> {
+    if load_last_sandbox(paths)?.as_deref() == Some(sandbox_name) {
+        let file = paths.last_sandbox_file();
+        if file.is_file() {
+            fs::remove_file(&file)
+                .with_context(|| format!("failed to remove last sandbox at {}", file.display()))?;
+        }
+    }
     Ok(())
 }
